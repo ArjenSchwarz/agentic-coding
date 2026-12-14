@@ -3,26 +3,38 @@
 
 Run: python3 claude/hooks/test_no_push_main.py
 
-The module filename is hyphenated, so it is loaded via importlib. Branch
-detection (get_current_branch) is monkeypatched so "while on <branch>" cases
-are deterministic and need no real git repository.
+The module filename is hyphenated, so it is loaded via importlib.
+
+- CASES pin get_current_branch, so "while on <branch>" needs no repository.
+- DIR_CASES use throwaway git repos and the real branch detection, because the
+  point is which directory the branch is read from.
+- The differential test runs the hook from before T-2625 next to the current
+  one. The old hook is the frozen copy in testdata/ (byte-identical to
+  claude/hooks/no-push-main.py at commit 0fe6ca8; do not edit it). A frozen
+  copy is used instead of `git show origin/main:...` because origin/main
+  becomes the new hook once this change is merged.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-_spec = importlib.util.spec_from_file_location(
-    "no_push_main", Path(__file__).with_name("no-push-main.py")
-)
-hook = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(hook)
 
+def _load(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hook = _load("no_push_main", "no-push-main.py")
+old_hook = _load("no_push_main_old", "testdata/no-push-main.before-T-2625.py")
 
 REAL_GET_CURRENT_BRANCH = hook.get_current_branch
 
@@ -68,54 +80,190 @@ CASES = [
 ]
 
 
-# --- cd tracking (T-2625) ---------------------------------------------------
-# These use throwaway git repos and the real branch detection, because the
-# point is which directory the branch is read from. Layout under a temp dir P:
-#   P/main-repo (on main), P/feat-repo (on feature-x); P itself is not a repo
-# {M}, {F}, {P} are absolute paths; "session" is the hook process cwd.
-# (command, session, should_block). Session is "M", "F" or "P".
+# --- which directory a git command runs in (T-2625) ---------------------------
+# Layout under a temp dir P (not a repo):
+#   {M} = P/main-repo (on main)          {F} = P/feat-repo (on feature-x)
+#   {S} = P/feat repo (feature-x, space) {F}/sub: a plain subdirectory
+#   {M}/link -> {F}/sub (symlink)
+# HOME is {M}. "session" is the hook process cwd: "M", "F", "P" or "SUB".
+# (command, session, should_block)
+
 # The shape Claude Code uses for commit messages.
 HEREDOC_COMMIT = (
     "git commit -m \"$(cat <<'EOF'\nSummary\n\nRun cd into dir first, it's needed\nEOF\n)\""
 )
 
 DIR_CASES = [
+    # ===== Tier A: a plain && chain, every cd followed exactly =====
     # false positive from the ticket: session on main, cd into a feature checkout
     ("cd {F} && git rebase origin/main", "M", ALLOW),
     ("cd {F} && git commit --amend", "M", ALLOW),
     ("cd {F} && git push", "M", ALLOW),
+    ("cd {F} && git reset --hard origin/main", "M", ALLOW),
+    ("cd {F} && git push -u origin HEAD", "M", ALLOW),
+    ("cd {F} && git restore .", "M", ALLOW),
     # false negative from the ticket: session on a feature branch, cd into main
     ("cd {M} && git rebase origin/main", "F", BLOCK),
     ("cd {M} && git reset --hard origin/main", "F", BLOCK),
     ("cd {M} && git commit --amend", "F", BLOCK),
     ("cd {M} && git push", "F", BLOCK),
-    ("cd {M}; git rebase", "F", BLOCK),
-    ("cd {M}\ngit rebase", "F", BLOCK),
-    ("cd {F}\ngit rebase", "M", ALLOW),
-    # last cd wins; earlier parts do not leak
+    ("cd {M} && git push -u origin HEAD", "F", BLOCK),
+    ("cd {M} && git clean -fd", "F", BLOCK),
+    # last cd wins; a cd after other commands still counts
     ("cd {M} && cd {F} && git rebase", "M", ALLOW),
     ("cd {F} && cd {M} && git rebase", "F", BLOCK),
     ("git status && cd {F} && git rebase", "M", ALLOW),
-    # relative paths resolve against the previous effective directory
-    ("cd main-repo && git rebase", "P", BLOCK),
-    ("cd feat-repo && git rebase", "P", ALLOW),
+    ("git fetch && cd {F} && git rebase origin/main", "M", ALLOW),
+    ("cd {F} && git fetch origin && git rebase origin/main && git push --force-with-lease", "M", ALLOW),
+    ("cd {F} && make test && git push", "M", ALLOW),
+    ("cd {M} && make test && git push", "F", BLOCK),
+    ("git push && cd {F}", "M", BLOCK),                 # the push runs before the cd
+    ("cd {F}&&git rebase", "M", ALLOW),
+    ("  cd\t{F}  &&  git   rebase  ", "M", ALLOW),
+    # relative paths resolve against the directory in effect
+    ("cd ./main-repo && git rebase", "P", BLOCK),
+    ("cd ./feat-repo && git rebase", "P", ALLOW),
+    ("cd ../feat-repo && git rebase x", "M", ALLOW),
+    ("cd ../main-repo && git rebase x", "F", BLOCK),
     ("cd {F} && cd ../main-repo && git rebase", "F", BLOCK),
-    # ~ and bare cd (HOME is set to M by the test)
+    ("cd {M} && cd ../feat-repo && git rebase", "M", ALLOW),
+    ("cd {F} && cd .. && cd ./main-repo && git rebase", "F", BLOCK),
+    ("cd {F}/.. && git rebase", "M", ALLOW),            # P is not a repo
+    ("cd .. && git rebase x", "SUB", ALLOW),            # {F}/sub -> {F}
+    ("cd . && git rebase", "M", BLOCK),
+    # ~ and ~/x via $HOME (HOME is {M})
     ("cd ~ && git rebase", "F", BLOCK),
-    ("cd && git rebase", "F", BLOCK),
     ("cd ~/ && git rebase", "F", BLOCK),
-    # git -C on the same part still wins over the cd
+    ("cd ~/../feat-repo && git rebase", "M", ALLOW),
+    # quoted paths
+    ("cd '{F}' && git rebase", "M", ALLOW),
+    ("cd \"{F}\" && git rebase", "M", ALLOW),
+    ("cd '{S}' && git rebase x", "M", ALLOW),
+    ("cd \"{S}\" && git commit --amend", "M", ALLOW),
+    ("cd '{M}' && git rebase", "F", BLOCK),
+    ("cd \"{M}\" && git rebase", "S", BLOCK),
+    # git -C on the same command still wins over the cd
     ("cd {F} && git -C {M} rebase", "F", BLOCK),
     ("cd {M} && git -C {F} rebase", "M", ALLOW),
     ("cd {P} && git -C main-repo rebase", "F", BLOCK),
-    # cd that may not have run: check both directories
+    ("cd {P} && git -C feat-repo rebase", "M", ALLOW),
+    ("cd {F} && git -C ../main-repo push", "F", BLOCK),
+    ("git -C {F} rebase x", "M", ALLOW),
+    ("git -C {M} rebase x", "F", BLOCK),
+    ("git -C {F} add -A && git -C {F} commit -m \"fix cd handling\" && git -C {F} push", "M", ALLOW),
+    # cd into a directory that is not a repo: git has no branch there
+    ("cd {P} && git rebase", "M", ALLOW),
+    # the words cd/pushd/popd as text in a plain chain are not a cd
+    ('git commit -m "fix cd handling" && git push', "F", ALLOW),
+    ('git commit -m "fix cd handling" && git push', "M", BLOCK),
+    ("git commit -m 'bump' -m 'uses pushd in script' && git push", "F", ALLOW),
+    ("git add . && git commit -m 'Update cd hook' && git push -u origin HEAD", "F", ALLOW),
+    ("git add . && git commit -m 'Update cd hook' && git push -u origin HEAD", "M", BLOCK),
+    ("echo cd && git push", "F", ALLOW),
+    ("echo cd && git push", "M", BLOCK),
+    ('git commit -m "see https://x.y/?a=1&b=2" && git push', "F", ALLOW),
+    ('git commit -m "see https://x.y/?a=1&b=2" && git push', "M", BLOCK),
+    ("cd {F} && git commit -m \"fix cd handling; see notes\" && git push", "M", ALLOW),
+    # a quoted string may span lines: it is still one word
+    ('git commit -m "subject\n\ngit push origin main\ncd {M}\ngit rebase" && git push', "F", ALLOW),
+    ("git commit -m 'subject\n\ngit push origin main\ncd {M}\ngit rebase' && git push", "F", ALLOW),
+    ('git commit -m "subject\n\nMention cd here" && git push', "M", BLOCK),
+    ('git commit --amend -m "subject\n\nbody"', "M", BLOCK),
+    ('cd {F} && git commit --amend -m "subject\n\nbody"', "M", ALLOW),
+    ('cd "{F}\n" && git rebase', "M", BLOCK),           # no such directory
+    # after a cd, a command that is not `git ...` itself has an unknown
+    # directory: whatever git operation its text mentions is run by something else
+    ("cd {F} && nice git rebase x", "M", BLOCK),
+    ("cd {F} && python3 -c \"import os; os.system('cd {M} && git rebase x')\"", "M", BLOCK),
+    ("cd {F} && find {M} -maxdepth 0 -execdir git rebase x +", "M", BLOCK),
+    ("cd {F} && echo \"git rebase\"", "F", BLOCK),
+    ("cd {F} && echo \"git status\" && git push", "M", ALLOW),
+    ("nice git rebase x", "F", ALLOW),                  # no cd: the session, as before
+    ("nice git rebase x", "M", BLOCK),
+
+    # ===== near-misses: not a plain chain, so Tier B =====
+    # Tier B from a session on main: the hook from before T-2625 decides
+    ("cd {F}; git rebase", "M", BLOCK),
+    ("cd {F}\ngit rebase", "M", BLOCK),
     ("cd {F} || git rebase", "M", BLOCK),
-    ("cd {M} || git rebase", "F", BLOCK),
-    ("git status || cd {F}; git rebase", "M", BLOCK),
+    ("cd {F} & git rebase origin/main", "M", BLOCK),
+    ("cd {F} && git rebase &", "M", BLOCK),
+    ("cd {F} | cat; git rebase", "M", BLOCK),
+    ("cd $DIR && git rebase", "M", BLOCK),
+    ("cd {F}\\ && git rebase", "M", BLOCK),
+    ("FOO=1 cd {F} && git rebase", "M", BLOCK),
+    ("cd - && git rebase", "M", BLOCK),
     ("cd {P}/nope && git rebase", "M", BLOCK),
     ("cd {P}/nope; git rebase", "M", BLOCK),
-    ("cd {P}/nope; git rebase", "F", ALLOW),
-    # unresolvable target: cwd-dependent checks block, whatever the session
+    ("cd {F} extra && git rebase", "M", BLOCK),
+    ("cd -P {F} && git rebase", "M", BLOCK),
+    ("cd -- {F} && git rebase", "M", BLOCK),
+    ("cd && git rebase", "M", BLOCK),
+    ("cd feat-repo && git rebase", "P", BLOCK),          # bare relative path: CDPATH
+    ("cd main-repo && git rebase", "P", BLOCK),
+    ("cd ~root && git rebase", "M", BLOCK),
+    ("cd {P}/*-repo && git rebase", "M", BLOCK),
+    ("cd {F} && git rebase > /dev/null", "M", BLOCK),
+    ("cd {F} && git rebase # onto main", "M", BLOCK),
+    ("cd {F}'' && git rebase", "M", BLOCK),             # adjacent quoted pieces
+    ("'cd' {F} && git rebase", "M", BLOCK),
+    ("cd {F} && git -C \"{F}\" rebase", "M", BLOCK),    # quoted -C path
+    ("cd {F} && git -C ~/ rebase", "M", BLOCK),
+    ("cd {F} && git -C {F} -C ../main-repo rebase", "M", BLOCK),
+    ("cd {F} && git commit --amend -C HEAD", "M", BLOCK),
+    ("cd {F} && git --no-pager -C {F} rebase", "M", BLOCK),
+    # wrappers and shell state changes
+    ("builtin cd {F} && git rebase", "M", BLOCK),
+    ("command cd {F} && git rebase", "M", BLOCK),
+    ("time cd {F} && git rebase", "M", BLOCK),
+    ("pushd {F} && git rebase", "M", BLOCK),
+    ("cd {F} && popd && git rebase", "M", BLOCK),
+    ("cd {F} && chdir {M} && git rebase", "M", BLOCK),
+    ("cd {F} && eval \"cd {M}\" && git rebase", "M", BLOCK),
+    ("cd {F} && source ./env.sh && git rebase", "M", BLOCK),
+    ("cd {F} && env -C {M} git rebase x", "M", BLOCK),
+    ("cd {F} && sudo git rebase", "M", BLOCK),
+    ("cd {F} && unset HOME && cd ~ && git rebase", "M", BLOCK),
+    ("cd {F} && export HOME={F} && cd ~ && git rebase", "M", BLOCK),
+    ("cd {F} && disable cd && cd {F} && git rebase", "M", BLOCK),
+    ("export GIT_DIR={M}/.git && cd {F} && git rebase x", "M", BLOCK),
+    # round 1 review: a cd that may not have run
+    ("false && cd {F}; git rebase origin/main", "M", BLOCK),
+    ("[ -d /nonexistent ] && cd {F}; git rebase origin/main", "M", BLOCK),
+    ("true && cd {F}\ngit rebase", "M", BLOCK),
+    ("true || cd {F} && git rebase", "M", BLOCK),
+    ("git status || cd {F}; git rebase", "M", BLOCK),
+    ("git status && cd {F} && false || true && git rebase", "M", BLOCK),
+    ("cd {F} & git reset --hard HEAD~1", "M", BLOCK),
+    ("cd {F} &\ngit rebase", "M", BLOCK),
+    ("cd {F} && true & git rebase", "M", BLOCK),
+    ("cd {F} && git status & git rebase", "M", BLOCK),
+    ("(cd {F} &); git rebase", "M", BLOCK),
+    ("(cd {F} && git rebase)", "M", BLOCK),
+    ("(\ncd {F}\n)\ngit rebase", "M", BLOCK),
+    ("(true; cd {F}; true); git rebase", "M", BLOCK),
+    ("if false; then\ncd {F}\nfi\ngit rebase", "M", BLOCK),
+    ("f() { true; cd {F}; }; git rebase", "M", BLOCK),
+    ("git reset \\\n--hard", "M", BLOCK),
+    # round 2 review: the scanner bug and the GIT_DIR / --git-dir regressions
+    ("cd ../feat-repo && echo \\$'a\\' && cd ../main-repo && git rebase x && echo \\$'b\\'", "M", BLOCK),
+    ("cd ../feat-repo && GIT_DIR=../main-repo/.git git rebase x", "M", BLOCK),
+    ("cd ../feat-repo && git --git-dir=../main-repo/.git rebase x", "M", BLOCK),
+    ("cd {F} && git --work-tree={M} --git-dir={M}/.git rebase x", "M", BLOCK),
+    ("cd() { :; }\ncd ../feat-repo && git rebase x", "M", BLOCK),
+    ("shopt -s expand_aliases\nalias cd=true\ncd ../feat-repo && git rebase x", "M", BLOCK),
+    ("cd \x00 && git rebase x", "M", BLOCK),
+    ("cd \"{F}\x00\" && git rebase x", "M", BLOCK),
+
+    # ===== Tier B, directory unknown: cwd-dependent checks block =====
+    # (session on a feature branch; the hook from before T-2625 allows these)
+    ("cd {M}; git rebase", "F", BLOCK),
+    ("cd {M}\ngit rebase", "F", BLOCK),
+    ("cd {M} || git rebase", "F", BLOCK),
+    ("cd {M} | git rebase", "F", BLOCK),
+    ("cd {M} && true & git rebase", "F", BLOCK),
+    ("cd {M} && git rebase x > /dev/null", "F", BLOCK),
+    ("cd && git rebase", "F", BLOCK),
     ("cd $DIR && git rebase", "F", BLOCK),
     ("cd ${DIR}/x && git rebase", "F", BLOCK),
     ("cd $(git rev-parse --show-toplevel) && git rebase", "F", BLOCK),
@@ -123,95 +271,81 @@ DIR_CASES = [
     ("cd - && git rebase", "F", BLOCK),
     ("cd {P}/*-repo && git rebase", "F", BLOCK),
     ("cd {F} extra && git rebase", "F", BLOCK),
-    ("pushd {F} && git rebase", "M", BLOCK),
+    ("cd -P {M} && git rebase", "F", BLOCK),
+    ("cd ~root && git rebase", "F", BLOCK),
+    ("\\cd {M} && git rebase", "F", BLOCK),
     ("pushd {M} && git rebase", "F", BLOCK),
     ("popd && git rebase", "F", BLOCK),
-    ("(cd {F} && git rebase)", "M", BLOCK),
+    ("chdir {M} && git rebase", "F", BLOCK),
     ("(cd {M} && git rebase)", "F", BLOCK),
     ("(cd {M}); git rebase", "F", BLOCK),
-    ("cd {M} | git rebase", "F", BLOCK),
-    # a later resolvable cd recovers from an unresolved one
-    ("cd $DIR; cd {F} && git rebase", "M", ALLOW),
-    # unresolved cd does not block commands that do not depend on the cwd
+    ("{ cd {M}; }; git rebase", "F", BLOCK),
+    ("for d in a b; do cd $d; git push; done", "F", BLOCK),
+    ("builtin cd {M} && git rebase", "F", BLOCK),
+    ("command cd {M} && git rebase", "F", BLOCK),
+    ("X=1 cd {M} && git rebase", "F", BLOCK),
+    ("env cd {M} && git rebase", "F", BLOCK),
+    ("time cd {M} && git rebase", "F", BLOCK),
+    ("eval \"cd {M}\" && git rebase", "F", BLOCK),
+    ("bash -c \"cd {M} && git rebase\"", "F", BLOCK),
+    ("bash -c 'cd ../main-repo && git rebase'", "F", BLOCK),
+    ("x=$(cd {M} && git rebase)", "F", BLOCK),
+    ("echo \"$(cd {M} && git rebase)\"", "F", BLOCK),
+    ("cat <<EOF\n$(cd {M} && git rebase)\nEOF", "F", BLOCK),
+    ("cd ../main-repo && echo \\$'a\\' && git rebase x", "F", BLOCK),
+    ("GIT_DIR={M}/.git git rebase x", "F", BLOCK),
+    ("GIT_WORK_TREE={M} GIT_DIR={M}/.git git commit --amend", "F", BLOCK),
+    ("git --git-dir={M}/.git rebase x", "F", BLOCK),
+    ("git --git-dir {M}/.git --work-tree {M} reset --hard", "F", BLOCK),
+    ("cd ../feat-repo && GIT_DIR=../main-repo/.git git rebase x", "F", BLOCK),
+    ("cd {M} && git -C \"{F}\" rebase", "F", BLOCK),
+    ("cd {M}; git push -u origin HEAD", "F", BLOCK),
+    ("cd {M}; git restore .", "F", BLOCK),
+    # git -C does not rescue an unknown directory: run the git command on its own
+    ("cd {M}; git -C {F} rebase x", "F", BLOCK),
+    # the same checks block when the cd really leads to a feature branch:
+    # accepted false positives (the previous head of this PR allowed them)
+    ("cd {P}/nope; git rebase", "F", BLOCK),
+    ("cd feat-repo && git rebase", "P", BLOCK),
+    ("cd $DIR; cd {F} && git rebase", "M", BLOCK),
+    ("cd {F}; git fetch || true; git rebase origin/main", "M", BLOCK),
+    ("cd {F} && for f in a b; do echo $f; done && git push", "M", BLOCK),
+    ("# don't\ncd {F}\ngit rebase origin/main", "M", BLOCK),
+    ("cd \"$(git rev-parse --show-toplevel)\" && git push -u origin HEAD", "F", BLOCK),
+    ("cd \"$REPO\" && git restore .", "F", BLOCK),
+    ("x=$(cd sub && pwd) && git push", "F", BLOCK),
+    ("echo $(cd sub && pwd); git push", "F", BLOCK),
+    ("for d in sub; do cd $d && git commit --amend --no-edit; cd ..; done", "F", BLOCK),
+    ("( cd sub && make ) && git push", "F", BLOCK),
+    ("cd sub && git push", "F", BLOCK),
+    # ... and when `cd` is only a word in text next to a cwd-dependent command
+    ("echo 'run cd x'; git push", "F", BLOCK),
+    ("grep -rn cd . ; git push", "F", BLOCK),
+    (HEREDOC_COMMIT + " && git push", "F", BLOCK),
+    ("cd {F} && " + HEREDOC_COMMIT + " && git push", "M", BLOCK),
+    ("git commit -F - <<'EOF'\nsubject\n\ncd {M}\ngit rebase\ngit push origin main\nEOF", "F", BLOCK),
+    ('echo "unterminated\ncd {F}\ngit rebase', "M", BLOCK),
+
+    # ===== Tier B: what does not depend on the directory is unaffected =====
     ("cd $DIR && git status", "F", ALLOW),
     ("cd $DIR && git push origin feature-x", "F", ALLOW),
     ("cd $DIR && git push origin main", "F", BLOCK),
     ("cd $DIR && ls", "F", ALLOW),
-    # cd into a directory that is not a repo: git has no branch there
-    ("cd {P} && git rebase", "M", ALLOW),
+    ("cd sub && git status", "F", ALLOW),
+    ("( cd sub && make )", "F", ALLOW),
+    (HEREDOC_COMMIT, "F", ALLOW),
+    (HEREDOC_COMMIT + " && git push -u origin feature-x", "F", ALLOW),
+    ("cd {F} && " + HEREDOC_COMMIT, "M", ALLOW),
+    ("GIT_DIR={M}/.git git status", "F", ALLOW),
+    ("GIT_DIR={M}/.git git push origin feature-x", "F", ALLOW),
 
-    # --- a cd that may not have run keeps the old directory (PR #13 review) ---
-    # Each of these really runs git on main, and the hook blocked them before
-    # it followed cd.
-    ("false && cd {F}; git rebase origin/main", "M", BLOCK),
-    ("[ -d /nonexistent ] && cd {F}; git rebase origin/main", "M", BLOCK),
-    ("true && cd {F}\ngit rebase", "M", BLOCK),
-    ("true || cd {F} && git rebase", "M", BLOCK),
-    ("git status && cd {F} && false || true && git rebase", "M", BLOCK),
-    # backgrounded: bash runs the whole list in a subshell, zsh its last command
-    ("cd {F} & git rebase origin/main", "M", BLOCK),
-    ("cd {F} & git reset --hard HEAD~1", "M", BLOCK),
-    ("cd {F} &\ngit rebase", "M", BLOCK),
-    ("cd {F} && true & git rebase", "M", BLOCK),
-    ("cd {F} && git status & git rebase", "M", BLOCK),
-    ("cd {M} && true & git rebase", "F", BLOCK),
-    # subshells, groups, functions and control flow: cd is not followed
-    ("cd {F} | cat; git rebase", "M", BLOCK),
-    ("(cd {F} &); git rebase", "M", BLOCK),
-    ("(\ncd {F}\n)\ngit rebase", "M", BLOCK),
-    ("(true; cd {F}; true); git rebase", "M", BLOCK),
-    ("if false; then\ncd {F}\nfi\ngit rebase", "M", BLOCK),
-    ("f() { true; cd {F}; }; git rebase", "M", BLOCK),
-    ("{ cd {M}; }; git rebase", "F", BLOCK),
-    ("for d in a b; do cd $d; git push; done", "F", BLOCK),
-    # cd behind another command word, or inside a string that is run
-    ("builtin cd {F} && git rebase", "M", BLOCK),
-    ("builtin cd {M} && git rebase", "F", BLOCK),
-    ("X=1 cd {M} && git rebase", "F", BLOCK),
-    ("cd {F} && eval \"cd {M}\" && git rebase", "M", BLOCK),
-    ("eval \"cd {M}\" && git rebase", "F", BLOCK),
-    ("bash -c \"cd {M} && git rebase\"", "F", BLOCK),
-    ("x=$(cd {M} && git rebase)", "F", BLOCK),
-    ("echo \"$(cd {M} && git rebase)\"", "F", BLOCK),
-    ("cat <<EOF\n$(cd {M} && git rebase)\nEOF", "F", BLOCK),
-    # a cd that certainly ran is still followed
-    ("git fetch && cd {F} && git rebase origin/main", "M", ALLOW),
-    ("cd {F} && git rebase &", "M", ALLOW),
-    ("cd {F}; git fetch || true; git rebase origin/main", "M", ALLOW),
-    ("cd '{F}' && git rebase", "M", ALLOW),
-    ("cd \"{F}\" && git rebase", "M", ALLOW),
-    ("cd {F} && for f in a b; do echo $f; done && git push", "M", ALLOW),
-    # backslash-newline joins lines
-    ("git reset \\\n--hard", "M", BLOCK),
-    ("git push \\\n  origin main", "F", BLOCK),
-
-    # --- the words cd/pushd/popd as text are not a cd (PR #13 review) ---
-    ('git commit -m "fix cd handling" && git push', "F", ALLOW),
-    ('git commit -m "fix cd handling" && git push', "M", BLOCK),
-    ("git commit -m 'bump' -m 'uses pushd in script' && git push", "F", ALLOW),
-    ("git add . && git commit -m 'Update cd hook' && git push -u origin HEAD", "F", ALLOW),
-    ("git add . && git commit -m 'Update cd hook' && git push -u origin HEAD", "M", BLOCK),
-    ("echo 'run cd x'; git push", "F", ALLOW),
+    # ===== Tier B without any directory change: the hook from before T-2625 =====
+    ("echo 'run it'; git push", "F", ALLOW),
     ("echo 'run cd x'; git push", "M", BLOCK),
-    ("echo cd && git push", "F", ALLOW),
-    ("grep -rn cd . ; git push", "F", ALLOW),
-    ("# it's a comment about cd\ngit push", "F", ALLOW),
-    ("# don't\ncd {F}\ngit rebase origin/main", "M", ALLOW),
-    ("git push origin main # comment", "F", BLOCK),
-    # multi-line messages and heredoc bodies are text, not commands
-    (HEREDOC_COMMIT + " && git push", "F", ALLOW),
     (HEREDOC_COMMIT + " && git push", "M", BLOCK),
     (HEREDOC_COMMIT + " --amend", "M", BLOCK),
-    ("cd {F} && " + HEREDOC_COMMIT + " && git push", "M", ALLOW),
-    ('git commit -m "subject\n\ngit push origin main\ncd {M}\ngit rebase" && git push', "F", ALLOW),
-    ("git commit -m 'subject\n\ngit push origin main\ncd {M}\ngit rebase' && git push", "F", ALLOW),
-    ('git commit --amend -m "subject\n\nbody"', "M", BLOCK),
-    ("git commit -F - <<'EOF'\nsubject\n\ncd {M}\ngit rebase\ngit push origin main\nEOF", "F", ALLOW),
-    ("cat > /dev/null <<EOF\ncd {M} and it's\nEOF\ngit push", "F", ALLOW),
-    ("cat > /dev/null <<-'EOF'\n\tcd {M}\n\tEOF\ngit push", "F", ALLOW),
-    # & inside redirects and quotes does not split
-    ('git commit -m "see https://x.y/?a=1&b=2" && git push', "F", ALLOW),
-    ('git commit -m "see https://x.y/?a=1&b=2" && git push', "M", BLOCK),
+    ("git commit -m \"$(cat <<'EOF'\nSummary\n\nBody\nEOF\n)\" && git push", "F", ALLOW),
+    ("git commit -F - <<'EOF'\nsubject\n\ngit push origin main\nEOF", "F", ALLOW),
     ("git status 2>&1 | head && git push", "F", ALLOW),
     ("git status 2>&1 | head && git push", "M", BLOCK),
     ("git push 2>&1", "F", ALLOW),
@@ -220,31 +354,230 @@ DIR_CASES = [
     ("git rebase >&2", "M", BLOCK),
     ("git commit --amend &>/dev/null", "F", ALLOW),
     ("git commit --amend &>/dev/null", "M", BLOCK),
-    ("git push origin HEAD:main & git status", "F", BLOCK),
-    # a command that cannot be parsed: the directory is unknown, every line
-    # is checked
-    ('echo "unterminated\ncd {F}\ngit rebase', "M", BLOCK),
-    ('echo "unterminated && git push', "F", BLOCK),
-    ("cat <<EOF\nnever closed\ngit rebase", "F", BLOCK),
-    ('echo "unterminated\ngit push origin main', "F", BLOCK),
+    ("echo it's fine && git push", "F", ALLOW),
+    ("echo it's fine && git push", "M", BLOCK),
+    ('echo "unterminated && git push', "F", ALLOW),
+    ("cat <<EOF\nnever closed\ngit rebase", "F", ALLOW),
     ('echo "unterminated\ngit push origin feature-x', "F", ALLOW),
     ("echo 'unterminated; git status", "F", ALLOW),
+    # Gaps of the hook from before T-2625 that Tier B keeps, because it is
+    # that hook: it does not split on `&` or newlines and does not strip
+    # comments. The previous head of this PR blocked these.
+    ("git push origin HEAD:main & git status", "F", ALLOW),
+    ("git push origin main # comment", "F", ALLOW),
+    ("git push \\\n  origin main", "F", ALLOW),
+    ('echo "unterminated\ngit push origin main', "F", ALLOW),
+    ("git commit -m x # c ' q\ngit push", "M", ALLOW),
+    ("cat <<EOF > f\nbody\nEOF\ngit push", "M", ALLOW),
+    # The same gaps with a `cd` word present: the directory is unknown, but
+    # the old checks do not see the git operation at all (a push on a later
+    # line; `-c 'git` read as a git option).
+    ("# it's a comment about cd\ngit push", "F", ALLOW),
+    ("# it's a comment about cd\ngit push", "M", ALLOW),
+    ("cat > /dev/null <<EOF\ncd {M} and it's\nEOF\ngit push", "F", ALLOW),
+    ("cat > /dev/null <<-'EOF'\n\tcd {M}\n\tEOF\ngit push", "F", ALLOW),
+    ("cd {F} && bash -c 'git rebase x'", "M", ALLOW),
+    ("cd ../feat-repo && bash -c 'git rebase x'", "M", ALLOW),
+    ("bash -c 'git rebase x'", "M", ALLOW),
 ]
 
 
-def run_dir_cases() -> list[str]:
+def _fill(template: str, paths: dict[str, str]) -> str:
+    for key, path in paths.items():
+        template = template.replace("{" + key + "}", path)
+    return template
+
+
+def _memoized(real):
+    """Cache branch detection per (session, cwd): the repos do not change."""
+    cache = {}
+
+    def get_current_branch(cwd=None):
+        key = (os.getcwd(), cwd)
+        if key not in cache:
+            cache[key] = real(cwd)
+        return cache[key]
+
+    return get_current_branch
+
+
+def run_dir_cases(paths: dict[str, str]) -> list[str]:
     failures = []
-    hook.get_current_branch = REAL_GET_CURRENT_BRANCH
+    for template, session, expect_block in DIR_CASES:
+        os.chdir(paths[session])
+        blocked = hook.check_command(_fill(template, paths)) is not None
+        if blocked != expect_block:
+            failures.append(
+                f"  {template!r} from session {session}: expected "
+                f"{'BLOCK' if expect_block else 'ALLOW'}, got "
+                f"{'BLOCK' if blocked else 'ALLOW'}"
+            )
+    return failures
+
+
+# Fragments for the differential test: every prefix, joined every way, with
+# every git operation.
+_PREFIXES = [
+    "", "true", "cd {F}", "cd {M}", "cd ../feat-repo", "cd ../main-repo", "cd '{F}'",
+    "cd feat-repo", "cd $DIR", "cd -", "cd {F} extra", "pushd {F}", "(cd {F})",
+    "builtin cd {F}", "X=1 cd {F}", "GIT_DIR={M}/.git", "echo 'cd {F}'", "echo \\$'a\\'",
+    "cd {F} && cd {M}", "cd {M} && cd {F}", "cd {F} && nice",
+]
+_JOINS = [" && ", "&&", "; ", " || ", " & ", " | ", "\n", " "]
+_OPERATIONS = [
+    "git push", "git push origin HEAD", "git push origin main", "git push origin feature-x",
+    "git rebase x", "git reset --hard", "git commit --amend", "git restore .", "git clean -fd",
+    "git status", "git -C {F} rebase x", "git -C {M} rebase x", "git -C ../main-repo rebase x",
+    "git --git-dir={M}/.git rebase x", "git commit -m 'cd' && git push", "git rebase x &",
+]
+
+
+def run_differential(paths: dict[str, str]) -> tuple[list[str], int]:
+    """Whatever the old hook blocks, the new one blocks too.
+
+    The one exception is a Tier A chain that has left the session directory:
+    there the new hook knows where git runs and the old one did not.
+    """
+    corpus = {cmd for cmd, _, _ in CASES} | {t for t, _, _ in DIR_CASES}
+    corpus |= {p + j + o for p, j, o in itertools.product(_PREFIXES, _JOINS, _OPERATIONS)}
+    failures, checked = [], 0
+    for template in sorted(corpus):
+        cmd = _fill(template, paths)
+        for session in ("M", "F"):
+            os.chdir(paths[session])
+            checked += 1
+            if not old_hook.check_command(cmd) or hook.check_command(cmd):
+                continue
+            steps = hook.plain_chain(cmd)
+            if steps is None or all(directory is None for _, directory in steps):
+                failures.append(f"  old blocks, new allows, not Tier A: {template!r} from session {session}")
+    return failures, checked
+
+
+def run_grammar_cases() -> tuple[list[str], int]:
+    """Pin what is a plain chain (Tier A), without any repository.
+
+    The differential test trusts the hook's own Tier A verdict, so the grammar
+    gets its own check: anything the shell could expand or split on must make
+    the command not plain.
+    """
+    not_plain = ["", " ", "&&", "git status &&", "&& git status", "git status && && git push"]
+    for ch in ";|&<>(){}$`\\#!*?[]^\n\r\x00'\"":
+        not_plain += [f"git status {ch} git push", f"git status{ch}", f"{ch}git status", f"git log a{ch}b"]
+    for ch in "$`\\":
+        not_plain.append(f'git commit -m "a{ch}b"')
+    not_plain += [f"{word} x && git status" for word in sorted(hook._NOT_PLAIN)]
+    not_plain += [
+        "A=1 git status", "A=1", "'git' status", "\"git\" status", "git status 'a''b'", "git 'a'b status",
+        "git commit -m \"a\"\"b\"", "git status\n", "git status &&\ngit push",
+        "cd", "cd /tmp /tmp", "cd -", "cd -P /tmp", "cd tmp", "cd ~root", "cd ~+", "cd =ls", "cd /nonexistent-dir-x",
+        "cd /tmp~x", "cd '~'", "cd ''", "cd /tmp && cd",
+        "GIT_DIR=/x git status", "git --git-dir=/x status", "git --work-tree /x status", "echo GIT_WORK_TREE",
+        "git -C", "git -C '/tmp' status", "git -C ~/x status", "git -C /tmp -C x status", "git -c a=b -C /tmp status",
+        "git commit --amend -C HEAD", "git commit -m 'use -C here'", "git -C/tmp status",
+    ]
+    plain = [
+        "git status", " git status ", "git status&&git push", "git\tstatus  &&  git push",
+        "git commit -m 'a;b|c&d(e)#f$g`h\\i' && git push", 'git commit -m "a;b|c&d(e)#f\'g" && git push',
+        "git commit -m 'line one\n\nline two' && git push", "cd / && git status", "cd /usr/ && cd .. && cd ./usr",
+        "git -C /tmp status", "git -C sub/dir push origin x", "echo cd pushd popd && make VAR=1 test",
+    ]
+    failures = [f"  should not be a plain chain: {cmd!r}" for cmd in not_plain if hook.plain_chain(cmd) is not None]
+    failures += [f"  should be a plain chain: {cmd!r}" for cmd in plain if hook.plain_chain(cmd) is None]
+    return failures, len(not_plain) + len(plain)
+
+
+def run_error_cases(paths: dict[str, str]) -> list[str]:
+    """An exception in the new logic gives the Tier B "unknown directory" outcome.
+
+    Runs outside any repo, so only the unknown directory can make a command block.
+    """
+    failures = []
+    os.chdir(paths["P"])
+
+    def expect(label: str, cmd: str, expect_block: bool):
+        if (hook.check_command(cmd) is not None) != expect_block:
+            failures.append(f"  {label}: expected {cmd!r} to {'BLOCK' if expect_block else 'ALLOW'}")
+
+    real_plain_chain = hook.plain_chain
+
+    def broken(command):
+        raise RuntimeError("bug")
+
+    hook.plain_chain = broken
+    try:
+        expect("broken plain_chain", "git rebase", BLOCK)
+        expect("broken plain_chain", "git push", BLOCK)
+        expect("broken plain_chain", "git status", ALLOW)
+        expect("broken plain_chain", "git push origin feature-x", ALLOW)
+        expect("broken plain_chain", "ls", ALLOW)
+    finally:
+        hook.plain_chain = real_plain_chain
+
+    reason = hook.check_command("cd $DIR && git rebase") or ""
+    if "git -C <path>" not in reason:
+        failures.append(f"  unknown directory: the reason should carry the hint, got {reason!r}")
+
+    # `cd ~` without HOME raises KeyError inside cd_target.
+    home = os.environ.pop("HOME")
+    try:
+        expect("no HOME", "cd ~ && git rebase", BLOCK)
+        expect("no HOME", "cd ~ && git status", ALLOW)
+    finally:
+        os.environ["HOME"] = home
+    return failures
+
+
+def run_symlink_cases(paths: dict[str, str]) -> list[str]:
+    """`cd ..` is only followed when a logical and a physical shell agree."""
+    failures = []
+    link = paths["M"] + "/link"  # -> {F}/sub
+
+    def expect(label: str, cmd: str, expect_block: bool):
+        if (hook.check_command(cmd) is not None) != expect_block:
+            failures.append(f"  {label}: expected {cmd!r} to {'BLOCK' if expect_block else 'ALLOW'}")
+
+    # In the chain: after `cd {M}/link`, `cd ..` is {M} by name and {F} through
+    # the symlink.
+    os.chdir(paths["F"])
+    expect("symlink in chain", f"cd {link} && git rebase x", ALLOW)
+    expect("symlink in chain", f"cd {link} && cd .. && git rebase x", BLOCK)
+    expect("symlink in chain", f"cd {link}/.. && git rebase x", BLOCK)
+
+    # At the start: the session is {F}/sub, but $PWD reaches it as {M}/link, so
+    # a shell that inherits $PWD takes `cd ..` to {M}.
+    os.chdir(paths["SUB"])
+    old_pwd = os.environ.get("PWD")
+    try:
+        os.environ["PWD"] = paths["SUB"]
+        expect("PWD is the real path", "cd .. && git rebase x", ALLOW)
+        os.environ["PWD"] = "/somewhere/stale"
+        expect("PWD is stale", "cd .. && git rebase x", ALLOW)
+        os.environ["PWD"] = link
+        expect("PWD is a symlink", "cd .. && git rebase x", BLOCK)
+        expect("PWD is a symlink", f"cd {paths['F']} && git rebase x", ALLOW)
+    finally:
+        if old_pwd is None:
+            del os.environ["PWD"]
+        else:
+            os.environ["PWD"] = old_pwd
+    return failures
+
+
+def run_repo_cases() -> tuple[list[str], int]:
+    """Build the throwaway repos and run everything that needs them."""
     old_cwd, old_home = os.getcwd(), os.environ.get("HOME")
     git_env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
     }
+    hook.get_current_branch = _memoized(REAL_GET_CURRENT_BRANCH)
+    old_hook.get_current_branch = _memoized(old_hook.get_current_branch)
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.realpath(tmp)
-        paths = {"M": f"{root}/main-repo", "F": f"{root}/feat-repo", "P": root}
-        for path, branch in ((paths["M"], "main"), (paths["F"], "feature-x")):
+        paths = {"M": f"{root}/main-repo", "F": f"{root}/feat-repo", "S": f"{root}/feat repo", "P": root}
+        for path, branch in ((paths["M"], "main"), (paths["F"], "feature-x"), (paths["S"], "feature-x")):
             os.mkdir(path)
             # symbolic-ref instead of `init -b` (git >= 2.28); the -c options
             # keep a system or global config from breaking the commit.
@@ -255,54 +588,25 @@ def run_dir_cases() -> list[str]:
                  "commit", "-q", "--allow-empty", "-m", "i"],
             ):
                 subprocess.run(["git", "-C", path, *args], check=True, env=git_env)
+        paths["SUB"] = paths["F"] + "/sub"
+        os.mkdir(paths["SUB"])
+        os.symlink(paths["SUB"], paths["M"] + "/link")
         os.environ["HOME"] = paths["M"]
+        os.environ.pop("PWD", None)
         try:
-            for template, session, expect_block in DIR_CASES:
-                cmd = template
-                for key, path in paths.items():
-                    cmd = cmd.replace("{" + key + "}", path)
-                os.chdir(paths[session])
-                blocked = hook.check_command(cmd) is not None
-                if blocked != expect_block:
-                    failures.append(
-                        f"  {template!r} from session {session}: expected "
-                        f"{'BLOCK' if expect_block else 'ALLOW'}, got "
-                        f"{'BLOCK' if blocked else 'ALLOW'}"
-                    )
+            failures = run_dir_cases(paths)
+            differential_failures, checked = run_differential(paths)
+            failures += differential_failures
+            failures += run_error_cases(paths)
+            failures += run_symlink_cases(paths)
         finally:
             os.chdir(old_cwd)
+            os.environ["PWD"] = old_cwd
             if old_home is None:
                 del os.environ["HOME"]
             else:
                 os.environ["HOME"] = old_home
-    return failures
-
-
-def run_scanner_failure_case() -> list[str]:
-    """A bug in the scanner must fail safe: the directory becomes unknown.
-
-    Runs outside any repo with the real branch detection, so only the
-    unknown directory can make `git rebase` block.
-    """
-    real_scan, old_cwd = hook._scan, os.getcwd()
-
-    def broken_scan(command):
-        raise RuntimeError("scanner bug")
-
-    hook._scan = broken_scan
-    hook.get_current_branch = REAL_GET_CURRENT_BRANCH
-    failures = []
-    with tempfile.TemporaryDirectory() as tmp:
-        os.chdir(tmp)
-        try:
-            if hook.check_command("git rebase") is None:
-                failures.append("  scanner failure: expected 'git rebase' to BLOCK")
-            if hook.check_command("git status") is not None:
-                failures.append("  scanner failure: expected 'git status' to ALLOW")
-        finally:
-            os.chdir(old_cwd)
-            hook._scan = real_scan
-    return failures
+    return failures, checked
 
 
 def main() -> int:
@@ -317,15 +621,20 @@ def main() -> int:
                 f"{'BLOCK (' + reason + ')' if blocked else 'ALLOW'}"
             )
 
-    failures += run_dir_cases()
-    failures += run_scanner_failure_case()
-    total = len(CASES) + len(DIR_CASES) + 1
+    grammar_failures, grammar = run_grammar_cases()
+    repo_failures, differential = run_repo_cases()
+    failures += grammar_failures + repo_failures
+    summary = (
+        f"{len(CASES)} pinned-branch cases, {grammar} grammar cases, {len(DIR_CASES)} directory cases, "
+        f"{differential} differential checks against the hook from before T-2625, "
+        f"8 error-path and 7 symlink checks"
+    )
 
     if failures:
-        print(f"FAILED {len(failures)}/{total}:")
+        print(f"FAILED {len(failures)} of: {summary}")
         print("\n".join(failures))
         return 1
-    print(f"ok — {total} cases passed")
+    print(f"ok: {summary}")
     return 0
 
 

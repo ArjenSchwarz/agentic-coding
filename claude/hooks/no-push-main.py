@@ -8,11 +8,17 @@ Blocks:
 - git history rewriting: reset --hard, rebase, commit --amend
 - git destructive operations: checkout ., restore ., clean -f
 - git branch manipulation: branch -D/-f, push --delete, push origin :main
-- cwd-dependent checks use the directory of a preceding `cd`. If the cd may
-  not have run, the previous directory is checked too; if the directory
-  cannot be resolved statically they assume a protected branch (see README)
 - gh CLI: API calls that modify refs/branches/protection, repo deletion,
   admin merges, force syncs, and mutating gh api calls targeting protected branches
+
+Which directory a git command runs in (T-2625), see README.md:
+- Tier A, a plain chain (simple commands joined only by `&&`, nothing for the
+  shell to expand): every `cd` is followed exactly, and each git command is
+  checked against the directory it runs in.
+- Tier B, everything else: the checks run against the session directory, as
+  they did before the hook followed `cd`. If the command also mentions a
+  directory change, the directory is unknown and every check that depends on
+  the current branch blocks.
 """
 
 from __future__ import annotations
@@ -20,17 +26,19 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 
 PROTECTED = {"main", "master"}
 
-# Stand-in for a working directory we cannot determine statically (see
-# _resolve_cd). get_current_branch reports it as a protected branch, so every
-# cwd-dependent check (bare push, rebase, reset --hard, commit --amend, ...)
-# blocks. Commands that name their target explicitly are unaffected.
-UNKNOWN_DIR = "<unresolved directory>"
+# Stands in for the directory of a git command when the hook cannot tell where
+# it runs. Branch detection then reports a protected branch.
+UNKNOWN_DIR = "<unknown directory>"
+UNKNOWN_HINT = (
+    " (The hook cannot tell which directory this runs in, so it assumed a"
+    " protected branch. Run the git command on its own with `git -C <path> ...`,"
+    " or in a plain `cd /path && git ...` chain.)"
+)
 
 # Regex matching git global options that take an argument (flag + value).
 # These appear between `git` and the subcommand and must be stripped
@@ -291,365 +299,186 @@ def check_gh_commands(cmd: str) -> str | None:
     return None
 
 
-class _Unparsed(Exception):
-    """The command uses shell syntax the scanner cannot follow."""
+def _split_compound_command(command: str) -> list[str]:
+    """Split a compound shell command on &&, ||, and ; into individual commands.
 
-
-# `<<[-] DELIM` with the delimiter bare, backslash-escaped or quoted.
-_HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([\w.+-]+))")
-
-
-def _skip_heredocs(command: str, pos: int, heredocs: list) -> int:
-    """Return the index just past the bodies of `heredocs`, which start at pos."""
-    for delimiter, strip_tabs in heredocs:
-        while True:
-            if pos >= len(command):
-                raise _Unparsed("unterminated heredoc")
-            end = command.find("\n", pos)
-            end = len(command) if end < 0 else end
-            line = command[pos:end]
-            pos = min(end + 1, len(command))
-            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-                break
-    return pos
-
-
-def _scan(command: str) -> list[tuple[str, str, str]]:
-    """Split a shell command into (operator, raw, code) parts.
-
-    Parts are separated by an unquoted `&&`, `||`, `;`, `&` or newline that is
-    not inside a `$(...)`, backtick or `${...}` substitution. `operator` is the
-    separator before the part ("" for the first). `raw` is the part's text
-    with comments and backslash-newline continuations removed. `code` is `raw`
-    without the text that the shell does not run: the contents of quoted
-    strings, and heredoc bodies. Substitutions stay in `code`, also inside
-    double quotes and unquoted heredocs, because the shell runs them.
-
-    So a multi-line commit message or heredoc body is never split into
-    "commands", and a `cd` word in one is not in `code`. Plain `( ... )` and
-    `{ ... }` are not tracked: their contents are split like top-level
-    commands, and _DirTracker stops following `cd` once it sees them.
-
-    Raises _Unparsed on unbalanced quotes, substitutions or heredocs.
+    Uses a simple split that handles the common case of chained commands.
+    Does not attempt to parse full shell syntax (subshells, pipes, etc.)
+    since those are rare in the tool-use context.
     """
-    parts: list[tuple[str, str, str]] = []
-    op = ""
-    raw: list[str] = []
-    code: list[str] = []
-    stack: list[str] = []  # closers of the open contexts: " ` ) }
-    heredocs: list[tuple[str, bool]] = []  # (delimiter, strip_tabs) awaiting a body
-    live_heredoc = False  # an awaited body has no quoted delimiter
-    i, n = 0, len(command)
+    # Split on && || ; but not inside quoted strings.
+    # For robustness, split on the operators and strip each part.
+    parts = re.split(r"\s*(?:&&|\|\||;)\s*", command)
+    return [p.strip() for p in parts if p.strip()]
 
-    def emit(text: str, is_code: bool = True) -> None:
-        raw.append(text)
-        if is_code:
-            code.append(text)
 
-    def split(next_op: str) -> None:
-        nonlocal op, raw, code
-        text = "".join(raw).strip()
-        if text:
-            parts.append((op, text, "".join(code).strip()))
-            op = next_op
-        # An empty part (`a &&\n b`, `a &\n b`) keeps the earlier operator.
-        raw, code = [], []
+def git_directory(cmd: str, directory: str | None) -> str | None:
+    """Where the git command in `cmd` runs when the shell is in `directory`.
 
-    while i < n:
-        ch, two = command[i], command[i : i + 2]
-        ctx = stack[-1] if stack else ""
+    `directory` is None for the session directory, which leaves the `-C` path
+    (or None) exactly as the hook used it before T-2625.
+    """
+    path = extract_git_cwd(cmd)
+    if path is None or directory == UNKNOWN_DIR:
+        return directory
+    return os.path.join(directory, path) if directory else path
 
-        if ch == "\\":
-            if two != "\\\n":  # backslash-newline joins two lines
-                emit(two, ctx != '"')
-            i += 2
-        elif ctx == '"':
-            if ch == '"':
-                stack.pop()
-                emit(ch)
-            elif two in ("$(", "${"):
-                stack.append(")" if two == "$(" else "}")
-                emit(two)
-                i += 1
-            elif ch == "`":
-                stack.append(ch)
-                emit(ch)
-            else:
-                emit(ch, False)
-            i += 1
-        elif ch == "'":
-            ansi_c = i > 0 and command[i - 1] == "$"  # $'...' allows \'
-            end = i + 1
-            while end < n and command[end] != "'":
-                end += 2 if ansi_c and command[end] == "\\" else 1
-            if end >= n:
-                raise _Unparsed("unterminated single quote")
-            raw.append(command[i : end + 1])
-            code.append("''")
-            i = end + 1
-        elif ch == '"':
-            stack.append(ch)
-            emit(ch)
-            i += 1
-        elif ch == "`":
-            if ctx == "`":
-                stack.pop()
-            else:
-                stack.append(ch)
-            emit(ch)
-            i += 1
-        elif two in ("$(", "${"):
-            stack.append(")" if two == "$(" else "}")
-            emit(two)
-            i += 2
-        elif ch == "(" and ctx == ")":  # nested parens inside $( ... )
-            stack.append(")")
-            emit(ch)
-            i += 1
-        elif ch == ctx and ch in ")}":
-            stack.pop()
-            emit(ch)
-            i += 1
-        elif ch == "#" and ctx != "}" and (i == 0 or command[i - 1] in " \t\n;&|()<>"):
-            end = command.find("\n", i)  # comment: skip to the end of the line
-            i = n if end < 0 else end
-        elif two == "<<" and ctx != "}":
-            if command[i : i + 3] == "<<<":  # here-string, not a heredoc
-                emit("<<<")
-                i += 3
-                continue
-            match = _HEREDOC.match(command, i)
-            if not match:
-                raise _Unparsed("unsupported heredoc delimiter")
-            strip_tabs, single, double, escaped, bare = match.groups()
-            if bare is not None and not escaped:
-                live_heredoc = True
-            delimiter = next(d for d in (single, double, bare) if d is not None)
-            heredocs.append((delimiter, bool(strip_tabs)))
-            emit(match.group(0))
-            i = match.end()
-        elif ch == "\n":
-            if heredocs:
-                end = _skip_heredocs(command, i + 1, heredocs)
-                body = command[i:end]
-                # An unquoted delimiter leaves substitutions in the body live.
-                emit(body, live_heredoc and bool(re.search(r"\$\(|`", body)))
-                heredocs, live_heredoc = [], False
-                i = end
-            else:
-                i += 1
-            if stack:
-                emit("\n")
-            else:
-                split("\n")
-        elif not stack and two in ("&&", "||"):
-            split(two)
-            i += 2
-        elif not stack and ch == ";":
-            split(";")
-            i += 1
-        elif (
-            not stack
-            and ch == "&"
-            and command[i + 1 : i + 2] != ">"  # &> redirect
-            and (i == 0 or command[i - 1] not in "<>|")  # >& <& |&
-        ):
-            split("&")
-            i += 1
+
+def check_parts(command: str, directory: str | None = None) -> str | None:
+    """Split `command` on && || ; and run every check on each part.
+
+    This is the whole decision procedure from before T-2625. Called with
+    directory=None it is that procedure unchanged; keep it that way.
+    """
+    git_checks = [check_push, check_history_rewrite, check_destructive, check_branch_manipulation]
+    gh_checks = [check_gh_commands]
+
+    for part in _split_compound_command(command):
+        cmd = " ".join(part.split())
+
+        if re.search(r"\bgit\b", cmd):
+            # `-C <path>` wins over the shell's directory, so branch detection
+            # runs in the worktree the git command actually operates on.
+            cwd = git_directory(cmd, directory)
+            # Normalize away global git options like -C, --git-dir, -c so that
+            # `git -C /some/path push` is checked the same as `git push`.
+            normalized = strip_git_global_opts(cmd)
+            for check in git_checks:
+                if check is check_branch_manipulation:
+                    reason = check(normalized)
+                else:
+                    reason = check(normalized, cwd)
+                if reason:
+                    return reason + (UNKNOWN_HINT if cwd == UNKNOWN_DIR else "")
+
+        if re.search(r"\bgh\b", cmd):
+            for check in gh_checks:
+                reason = check(cmd)
+                if reason:
+                    return reason
+
+    return None
+
+
+# --- Tier A: a plain chain ---------------------------------------------------
+
+# A word is bare safe characters, a single-quoted string, or a double-quoted
+# string without anything the shell expands. Quoted strings may span lines.
+_WORD = r"""[A-Za-z0-9_./:@%+,=~-]+|'[^']*'|"[^"\\$`]*\""""
+_SIMPLE = rf"(?:{_WORD})(?:[ \t]+(?:{_WORD}))*"
+_PLAIN_CHAIN = re.compile(rf"[ \t]*{_SIMPLE}[ \t]*(?:&&[ \t]*{_SIMPLE}[ \t]*)*")
+_TOKEN = re.compile(rf"&&|{_WORD}")
+
+# A path with nothing in it for the shell to expand (so no `~` and no `=`).
+_LITERAL_PATH = re.compile(r"[A-Za-z0-9_./:@%+,-]+")
+
+# The one `-C` form trusted in a plain chain: `git -C <literal path> ...` with
+# no other `-C` anywhere. extract_git_cwd reads it the way git does.
+_GIT_C = re.compile(rf"git -C {_LITERAL_PATH.pattern}(?: (?:(?!-C).)*)?", re.DOTALL)
+
+# First words that can change the shell's directory or state without being a
+# plain `cd`, or that run another command line. A chain using one is not plain.
+# The list covers shell builtins and keywords; it cannot know the user's own
+# functions and aliases.
+_NOT_PLAIN = frozenset(
+    "builtin command eval exec source . - time noglob nocorrect repeat coproc "
+    "pushd popd chdir export declare typeset local readonly unset set setopt "
+    "unsetopt shopt alias unalias hash enable disable trap read "
+    "env sudo bash sh zsh".split()
+)
+
+# Text that means the hook cannot know where a git command runs (Tier B).
+_GIT_DIR_OVERRIDE = re.compile(r"GIT_DIR|GIT_WORK_TREE|--git-dir|--work-tree")
+_DIR_CHANGE_WORD = re.compile(r"\b(?:cd|chdir|pushd|popd)\b")
+
+
+def cd_target(cwd: str | None, args: list[str]) -> str | None:
+    """Return the directory `cd <args>` certainly ends up in, or None.
+
+    Accepted: exactly one argument, naming an existing directory, written as
+    `/x`, `./x`, `../x`, `~` or `~/x`. A bare `sub` is not accepted (CDPATH
+    could send it elsewhere), nor are options, `-` or `~user`. `cwd` is the
+    directory the chain is in, None for the session directory.
+    """
+    if len(args) != 1:
+        return None
+    arg = args[0]
+    if arg[0] in "'\"":
+        path = arg[1:-1]
+    elif _LITERAL_PATH.fullmatch(arg):
+        path = arg
+    elif arg == "~" or (arg.startswith("~/") and _LITERAL_PATH.fullmatch(arg[1:])):
+        path = os.environ["HOME"] + arg[1:]  # no HOME: KeyError, so unknown
+    else:
+        return None
+    if not (path in (".", "..") or path.startswith(("/", "./", "../"))):
+        return None
+    if not path.startswith("/"):
+        if cwd is None:
+            cwd = os.getcwd()
+            # A shell keeps an inherited $PWD that reaches the session
+            # directory through a symlink, and `cd ..` then depends on it.
+            pwd = os.environ.get("PWD", cwd)
+            if pwd != cwd and os.path.realpath(pwd) == os.path.realpath(cwd):
+                return None
+        path = os.path.join(cwd, path)
+    # `..` must mean the same whether the shell resolves it by name (the
+    # default) or through symlinks (`set -P`, zsh `chase_links`).
+    logical = os.path.normpath(path)
+    if not os.path.isdir(logical) or os.path.realpath(logical) != os.path.realpath(path):
+        return None
+    return logical
+
+
+def plain_chain(command: str) -> list[tuple[str, str | None]] | None:
+    """Tier A: return [(simple command, directory it runs in)], or None.
+
+    None means the command is not a plain chain. The directory is None until
+    the chain leaves the session directory, then the path of the last `cd`.
+    A command after a `cd` that is not `git ...` itself gets UNKNOWN_DIR: if
+    its text mentions a git operation, something else decides where that runs.
+    """
+    if not _PLAIN_CHAIN.fullmatch(command) or _GIT_DIR_OVERRIDE.search(command):
+        return None
+    steps, words, cwd = [], [], None
+    for token in _TOKEN.findall(command) + ["&&"]:
+        if token != "&&":
+            words.append(token)
+            continue
+        name, text = words[0], " ".join(words)
+        if "=" in name or name[0] in "'\"" or name in _NOT_PLAIN:
+            return None
+        if name == "cd":
+            cwd = cd_target(cwd, words[1:])
+            if cwd is None:
+                return None
+        elif name != "git":
+            steps.append((text, cwd and UNKNOWN_DIR))
+        elif "-C" in text and not _GIT_C.fullmatch(text):
+            return None
         else:
-            emit(ch)
-            i += 1
-
-    if stack or heredocs:
-        raise _Unparsed("unbalanced quotes, substitution or heredoc")
-    split("")
-    return parts
-
-
-def _split_naive(command: str) -> list[tuple[str, str, str]]:
-    """Fallback split for a command _scan could not parse.
-
-    Returns the whole command (which check_command splits the way the hook
-    always has, on `&&`, `||` and `;`) plus every line and `&`-separated
-    piece, so text that may or may not be a command is checked both ways.
-    """
-    tokens = re.split(r"\s*(&&|\|\||;|&|\n)\s*", command)
-    pieces = [(tokens[i - 1] if i else "", tokens[i].strip()) for i in range(0, len(tokens), 2)]
-    return [("", command, command)] + [(op, part, part) for op, part in pieces if part]
-
-
-# Where a command name can start in `code`: after a separator, an opening
-# group/substitution, or a word that takes a command.
-_CMD_START = (
-    r"(?:^|[\n;&|(){}`!]"
-    r"|\b(?:then|do|else|elif|if|while|until|time|builtin|command|exec|eval)\s)"
-    r"\s*(?:[A-Za-z_]\w*=\S*\s+)*"  # VAR=value prefixes
-)
-# A directory-changing command in command position.
-_CD_COMMAND = re.compile(_CMD_START + r"(?:cd|pushd|popd)(?=$|[\s;&|(){}`<>])")
-# A command that runs a string as shell code; with _CD_WORD it catches
-# `eval "cd X"` and `bash -c "cd X && ..."`, whose cd is inside quotes.
-_SHELL_COMMAND = re.compile(_CMD_START + r"(?:eval|bash|sh|zsh)(?=$|\s)")
-_CD_WORD = re.compile(r"(?:^|[\s(){};&|`'\"])(?:cd|pushd|popd)(?=$|[\s(){};&|`'\"])")
-# Subshells, groups, function definitions and control flow: a cd inside one
-# may not run, or may not carry over to later commands.
-_NOT_FLAT = re.compile(
-    r"(?<!\$)[({]"
-    r"|^\s*(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|select|function)\b"
-)
-# Shell syntax that means a `cd` part is not a plain, standalone `cd <path>`.
-_NOT_PLAIN_CD = re.compile(r"[|(){}<>$`*?\[]")
-
-
-def _resolve_cd(part: str, base: str) -> str | None:
-    """Return the directory a plain `cd` part moves to, or None if unknown.
-
-    `base` is the directory before the cd.
-    Handled: absolute and relative paths, `~`, bare `cd` (HOME), `--`/-L/-P.
-    Unknown (None): variables, command substitution, globs, quotes that fail
-    to parse, `cd -`, other options, extra arguments, pushd/popd, and any cd
-    combined with pipes, redirects, groups or subshells.
-    """
-    if _NOT_PLAIN_CD.search(part):
-        return None
-    try:
-        words = shlex.split(part)
-    except ValueError:
-        return None
-    if not words or words[0] != "cd":
-        return None
-    args = [w for w in words[1:] if w not in ("--", "-L", "-P")]
-    if len(args) > 1 or (args and args[0].startswith("-")):
-        return None
-    arg = os.path.expanduser(args[0] if args else "~")
-    if arg.startswith("~") or (base == UNKNOWN_DIR and not os.path.isabs(arg)):
-        return None
-    return os.path.realpath(os.path.join(base, arg))
-
-
-def _session_dir() -> str:
-    try:
-        return os.getcwd()
-    except OSError:
-        return UNKNOWN_DIR
-
-
-class _DirTracker:
-    """Tracks the directories each part of a compound command may run in.
-
-    The result is a set because a cd may not have run: callers check every
-    directory and block if any of them is on a protected branch. A directory
-    is only dropped from the set when a plain `cd <path>` certainly ran:
-
-    - The first command of an and-or list (after `;`, newline or `&`) runs.
-    - `a && cd X && git ...`: git only runs if the cd did, so X is certain
-      for the rest of the list. After the list (`a && cd X; git ...`) the cd
-      may have been skipped, so the old directory is possible again.
-    - After a `||`, any earlier part of the list may have been skipped.
-    - A list ended by `&` runs in the background: bash runs all of it in a
-      subshell, zsh only its last command. So a cd in it may or may not
-      carry over, and the directory from before the list stays possible.
-    - A cd that is not a plain `cd <path>`, or that comes after the first
-      subshell, group, function or control-flow keyword in the command,
-      makes the directory UNKNOWN_DIR.
-    """
-
-    def __init__(self, parsed: bool):
-        # A command _scan could not parse gets no cd tracking at all.
-        self.parsed = parsed
-        self.dirs = {_session_dir()} if parsed else {UNKNOWN_DIR}
-        self.list_start = self.dirs  # at the start of the current and-or list
-        self.list_ends: set = set()  # every point the current list may stop at
-        self.or_seen = False
-        self.flat = True
-
-    def step(self, op: str, raw: str, code: str) -> set:
-        """Return the directories the part may run in, applying its own cd."""
-        if not self.parsed:
-            return self.dirs
-        if op not in ("&&", "||"):  # a new and-or list starts here
-            if op == "&":
-                self.dirs = self.list_start | self.list_ends
-            elif self.list_ends:
-                self.dirs = self.list_ends
-            self.list_start, self.list_ends, self.or_seen = self.dirs, set(), False
-        self.or_seen = self.or_seen or op == "||"
-        if self.or_seen:
-            self.dirs = self.dirs | self.list_start | self.list_ends
-        self.flat = self.flat and not _NOT_FLAT.search(code)
-        if _CD_COMMAND.search(code) or (_SHELL_COMMAND.search(code) and _CD_WORD.search(raw)):
-            self.dirs = self._after_cd(raw)
-        self.list_ends = self.list_ends | self.dirs
-        return self.dirs
-
-    def _after_cd(self, raw: str) -> set:
-        if not self.flat:
-            return {UNKNOWN_DIR}
-        new = set()
-        for base in self.dirs:
-            target = _resolve_cd(raw, base)
-            if target is None:
-                return {UNKNOWN_DIR}
-            # A cd to a missing directory fails and leaves us where we were.
-            new.add(target if os.path.isdir(target) else base)
-        return new
-
-
-def _git_dirs(cmd: str, dirs: set) -> list:
-    """Directories to run branch detection in for one git command."""
-    c = extract_git_cwd(cmd)  # `-C` on the git command beats the cd
-    if c is None:
-        return sorted(dirs)
-    if os.path.isabs(c):
-        return [c]
-    return sorted({UNKNOWN_DIR if d == UNKNOWN_DIR else os.path.join(d, c) for d in dirs})
+            steps.append((text, cwd))
+        words = []
+    return steps
 
 
 def check_command(command: str) -> str | None:
     """Return a reason string if the command should be blocked, None otherwise."""
-    git_checks = [check_push, check_history_rewrite, check_destructive, check_branch_manipulation]
-    gh_checks = [check_gh_commands]
-
+    unknown = bool(_DIR_CHANGE_WORD.search(command) or _GIT_DIR_OVERRIDE.search(command))
     try:
-        parts, parsed = _scan(command), True
-    except Exception:  # _Unparsed, or a scanner bug: fail safe either way
-        parts, parsed = _split_naive(command), False
-    tracker = _DirTracker(parsed)
+        steps = plain_chain(command)
+    except Exception:  # a bug or an odd path (e.g. a NUL byte) must not allow
+        steps, unknown = None, True
 
-    for op, raw, code in parts:
-        dirs = tracker.step(op, raw, code)
-        # Within a part, split on && / || / ; wherever they appear (also
-        # inside quotes and substitutions), as the hook did before it parsed
-        # quotes. This keeps every check it used to make.
-        for piece in re.split(r"&&|\|\||;", raw):
-            cmd = " ".join(piece.split())
+    if steps is None:
+        # Tier B. The first call is the hook from before T-2625, so nothing it
+        # blocked can get through; the second can only add blocks.
+        return check_parts(command) or (check_parts(command, UNKNOWN_DIR) if unknown else None)
 
-            if re.search(r"\bgit\b", cmd):
-                # Normalize away global git options like -C, --git-dir, -c so
-                # that `git -C /some/path push` is checked the same as `git push`.
-                normalized = strip_git_global_opts(cmd)
-                for cwd in _git_dirs(cmd, dirs):
-                    for check in git_checks:
-                        if check is check_branch_manipulation:
-                            reason = check(normalized)
-                        else:
-                            reason = check(normalized, cwd)
-                        if reason:
-                            if cwd == UNKNOWN_DIR:
-                                reason += (
-                                    " (the working directory is unknown: the command"
-                                    " changes directory in a way the hook cannot follow,"
-                                    " or could not be parsed; use `git -C <path>` or a"
-                                    " plain `cd <path> && git ...`)"
-                                )
-                            return reason
-
-            if re.search(r"\bgh\b", cmd):
-                for check in gh_checks:
-                    reason = check(cmd)
-                    if reason:
-                        return reason
-
+    for text, directory in steps:
+        reason = check_parts(text, directory)
+        if reason:
+            return reason
     return None
 
 

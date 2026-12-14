@@ -115,8 +115,6 @@ DIR_CASES = [
     ("git status && cd {F} && git rebase", "M", ALLOW),
     ("git fetch && cd {F} && git rebase origin/main", "M", ALLOW),
     ("cd {F} && git fetch origin && git rebase origin/main && git push --force-with-lease", "M", ALLOW),
-    ("cd {F} && make test && git push", "M", ALLOW),
-    ("cd {M} && make test && git push", "F", BLOCK),
     ("git push && cd {F}", "M", BLOCK),                 # the push runs before the cd
     ("cd {F}&&git rebase", "M", ALLOW),
     ("  cd\t{F}  &&  git   rebase  ", "M", ALLOW),
@@ -177,7 +175,21 @@ DIR_CASES = [
     ("cd {F} && python3 -c \"import os; os.system('cd {M} && git rebase x')\"", "M", BLOCK),
     ("cd {F} && find {M} -maxdepth 0 -execdir git rebase x +", "M", BLOCK),
     ("cd {F} && echo \"git rebase\"", "F", BLOCK),
-    ("cd {F} && echo \"git status\" && git push", "M", ALLOW),
+    # once a chain contains anything but `cd` and `git` (it could be a function
+    # or alias that changes directory), a git command after a `cd` has to pass
+    # against the tracked directory and the session directory
+    ("cd {F} && z main && git rebase x", "M", BLOCK),
+    ("cd {F} && make test && git push", "M", BLOCK),
+    ("cd {F} && echo \"git status\" && git push", "M", BLOCK),
+    ("make test && cd {F} && git push", "M", BLOCK),
+    ("cd {M} && true && git rebase x", "F", BLOCK),
+    ("cd {M} && make test && git push", "F", BLOCK),
+    ("cd '{S}' && make test && git push", "F", ALLOW),
+    ("cd {F} && echo \"git status\" && git push", "S", ALLOW),
+    ("cd {P} && true && git -C {F} push", "M", ALLOW),           # -C names the directory
+    ("cd {F} && true && git -C ../main-repo push", "S", BLOCK),
+    ("cd {F} && make test && git push origin feature-x", "M", ALLOW),
+    ("cd {F} && git add . && git commit -m \"x\" && git push", "M", ALLOW),
     ("nice git rebase x", "F", ALLOW),                  # no cd: the session, as before
     ("nice git rebase x", "M", BLOCK),
 
@@ -421,7 +433,7 @@ _PREFIXES = [
     "", "true", "cd {F}", "cd {M}", "cd ../feat-repo", "cd ../main-repo", "cd '{F}'",
     "cd feat-repo", "cd $DIR", "cd -", "cd {F} extra", "pushd {F}", "(cd {F})",
     "builtin cd {F}", "X=1 cd {F}", "GIT_DIR={M}/.git", "echo 'cd {F}'", "echo \\$'a\\'",
-    "cd {F} && cd {M}", "cd {M} && cd {F}", "cd {F} && nice",
+    "cd {F} && cd {M}", "cd {M} && cd {F}", "cd {F} && nice", "cd {F} && true &&", "true && cd {F} &&",
 ]
 _JOINS = [" && ", "&&", "; ", " || ", " & ", " | ", "\n", " "]
 _OPERATIONS = [
@@ -435,8 +447,10 @@ _OPERATIONS = [
 def run_differential(paths: dict[str, str]) -> tuple[list[str], int]:
     """Whatever the old hook blocks, the new one blocks too.
 
-    The one exception is a Tier A chain that has left the session directory:
-    there the new hook knows where git runs and the old one did not.
+    The one exception is a plain chain of only `cd` and `git` commands that
+    has left the session directory: there the new hook knows where git runs
+    and the old one did not. The exemption reads the chain's commands from
+    plain_chain (a `cd` is not listed, so every listed command must be git).
     """
     corpus = {cmd for cmd, _, _ in CASES} | {t for t, _, _ in DIR_CASES}
     corpus |= {p + j + o for p, j, o in itertools.product(_PREFIXES, _JOINS, _OPERATIONS)}
@@ -449,7 +463,8 @@ def run_differential(paths: dict[str, str]) -> tuple[list[str], int]:
             if not old_hook.check_command(cmd) or hook.check_command(cmd):
                 continue
             steps = hook.plain_chain(cmd)
-            if steps is None or all(directory is None for _, directory in steps):
+            only_cd_and_git = steps is not None and all(text.split()[0] == "git" for text, _ in steps)
+            if not only_cd_and_git or all(directory is None for _, directory in steps):
                 failures.append(f"  old blocks, new allows, not Tier A: {template!r} from session {session}")
     return failures, checked
 

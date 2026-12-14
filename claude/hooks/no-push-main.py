@@ -14,7 +14,8 @@ Blocks:
 Which directory a git command runs in (T-2625), see README.md:
 - Tier A, a plain chain (simple commands joined only by `&&`, nothing for the
   shell to expand): every `cd` is followed exactly, and each git command is
-  checked against the directory it runs in.
+  checked against the directory it runs in. Only a chain made of nothing but
+  `cd` and `git` commands can pass where the session directory would block.
 - Tier B, everything else: the checks run against the session directory, as
   they did before the hook followed `cd`. If the command also mentions a
   directory change, the directory is unknown and every check that depends on
@@ -378,8 +379,9 @@ _GIT_C = re.compile(rf"git -C {_LITERAL_PATH.pattern}(?: (?:(?!-C).)*)?", re.DOT
 
 # First words that can change the shell's directory or state without being a
 # plain `cd`, or that run another command line. A chain using one is not plain.
-# The list covers shell builtins and keywords; it cannot know the user's own
-# functions and aliases.
+# This is defence in depth: the list cannot know the user's own functions and
+# aliases, which is why plain_chain keeps the session directory in play once
+# a chain contains anything but `cd` and `git`.
 _NOT_PLAIN = frozenset(
     "builtin command eval exec source . - time noglob nocorrect repeat coproc "
     "pushd popd chdir export declare typeset local readonly unset set setopt "
@@ -435,12 +437,18 @@ def plain_chain(command: str) -> list[tuple[str, str | None]] | None:
 
     None means the command is not a plain chain. The directory is None until
     the chain leaves the session directory, then the path of the last `cd`.
-    A command after a `cd` that is not `git ...` itself gets UNKNOWN_DIR: if
-    its text mentions a git operation, something else decides where that runs.
+
+    The tracked directory replaces the session directory only while every
+    command so far is `cd` or `git`. Any other command might be a function or
+    alias that changes directory, so after one a git command is listed twice,
+    with the tracked directory and with the session directory, and has to
+    pass both. A command after a `cd` that is not `git ...` itself gets
+    UNKNOWN_DIR: if its text mentions a git operation, something else decides
+    where that runs.
     """
     if not _PLAIN_CHAIN.fullmatch(command) or _GIT_DIR_OVERRIDE.search(command):
         return None
-    steps, words, cwd = [], [], None
+    steps, words, cwd, only_cd_and_git = [], [], None, True
     for token in _TOKEN.findall(command) + ["&&"]:
         if token != "&&":
             words.append(token)
@@ -453,11 +461,14 @@ def plain_chain(command: str) -> list[tuple[str, str | None]] | None:
             if cwd is None:
                 return None
         elif name != "git":
+            only_cd_and_git = False
             steps.append((text, cwd and UNKNOWN_DIR))
         elif "-C" in text and not _GIT_C.fullmatch(text):
             return None
         else:
             steps.append((text, cwd))
+            if cwd and not only_cd_and_git:
+                steps.append((text, None))
         words = []
     return steps
 

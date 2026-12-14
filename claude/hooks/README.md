@@ -109,20 +109,35 @@ The hook receives tool input as JSON on stdin. It checks the command against fiv
 
 **Directory tracking (`cd` in compound commands):**
 
-Branch detection runs in the directory the git command will actually run in. `git -C <path>` wins; otherwise the hook follows `cd` through `&&`, `;`, `&` and newlines, so `cd <feature-worktree> && git rebase` is checked against the feature worktree and `cd <main-checkout> && git rebase` against main. Relative paths resolve against the previous directory; `~` and bare `cd` use `$HOME`.
+Branch detection runs in the directory the git command will actually run in. `git -C <path>` wins; otherwise the hook follows a plain `cd <path>` through `&&`, `||`, `;`, `&` and newlines, so `cd <feature-worktree> && git rebase` is checked against the feature worktree and `cd <main-checkout> && git rebase` against main. Relative paths resolve against the previous directory; `~` and bare `cd` use `$HOME`.
 
-When the directory cannot be determined, the hook assumes a protected branch for cwd-dependent checks (bare push, `HEAD` push, rebase, `reset --hard`, `commit --amend`, destructive ops). A false positive is accepted, a false negative is not. Commands that name their target (`git push origin feature-x`, `git status`) are not affected.
+A directory is only dropped from consideration when the `cd` away from it certainly ran. When a `cd` may have been skipped, the hook checks every directory the command could be in and blocks if any of them is on a protected branch. When the directory cannot be determined at all, it assumes a protected branch for cwd-dependent checks (bare push, `HEAD` push, rebase, `reset --hard`, `commit --amend`, destructive ops). A false positive is accepted, a false negative is not. Commands that name their target (`git push origin feature-x`, `git status`) are not affected.
 
 | Case | Behaviour |
 |---|---|
+| `cd X && git ...`, `cd X; git ...`, `a && cd X && git ...` | cd certainly ran before git: X is used |
+| `a && cd X; git ...`, `a \|\| cd X; git ...` | cd may have been skipped: X and the previous directory are both checked |
+| `cd X \|\| git ...`, and anything after a `\|\|` in the same list | earlier parts may have been skipped: every directory so far is checked |
+| `cd X & git ...`, `cd X && a & git ...` | backgrounded (bash: the whole list runs in a subshell, zsh: only its last command): X and the previous directory are both checked |
 | `cd <missing dir>` | cd treated as not run; the previous directory stays in effect |
-| `cd X \|\| git ...`, `git ... \|\| cd X` | cd may or may not have run: both directories are checked |
-| `cd $DIR`, `cd $(...)`, `` cd `...` ``, globs, `cd -`, extra args | unresolved, assume protected |
-| `pushd`, `popd` | unresolved, assume protected |
-| `( cd X && ... )`, `{ cd X; }`, `cd X \| git ...`, any `cd` word inside a part with pipes/redirects | unresolved, assume protected (also when the cd would not have carried over) |
-| a later plain `cd <path>` | recovers: the new path is used again |
+| `cd <dir outside any repo>` | allowed: there is no branch to protect, and git itself fails there |
+| `cd $DIR`, `cd $(...)`, `` cd `...` ``, globs, `cd -`, extra args, redirects | unresolved, assume protected |
+| `pushd`, `popd`, `builtin cd X`, `command cd X`, `VAR=1 cd X` | unresolved, assume protected |
+| `cd X \| ...`, `x=$(cd X && ...)`, `eval "cd X"`, `bash -c "cd X && ..."` | unresolved, assume protected (also when the cd would not have carried over) |
+| `( ... )`, `{ ...; }`, function definitions, `if`/`for`/`while`/`case` | from the first of these on, no `cd` in the command is followed: any `cd` after that point is unresolved |
+| a later plain `cd <path>` in a command without those constructs | recovers: the new path is used again |
 
-Deliberately not handled: `CDPATH`, quoted `"~"` (treated like an unquoted `~`), symlinked `..` (paths are resolved physically), `--git-dir`/`--work-tree`, `-C ~`, and the word `cd` appearing inside an argument or quoted string (treated as a cd, so it blocks later cwd-dependent checks in that command).
+Only a `cd`, `pushd` or `popd` in command position counts. The hook parses quotes, comments, heredocs and `$(...)` / backtick substitutions, so these are not treated as a `cd` and their lines are not treated as separate commands:
+
+- `git commit -m "fix cd handling" && git push`
+- a multi-line `-m "..."` message or `<<'EOF'` heredoc body containing lines such as `cd dir` or `git push origin main`
+- `echo cd`, `grep cd file`, `# a comment about cd`
+
+`&` in a redirect (`2>&1`, `&>file`, `>&2`) or inside quotes is not a separator, and a backslash-newline joins two lines. Within one command, the checks still look at quoted text the way they did before the hook parsed quotes (for example `git commit -m "explain git rebase"` on main is blocked).
+
+If the command cannot be parsed (unbalanced quotes, an unterminated heredoc, `<<` inside `$(( ))`), the hook fails safe: the directory is unknown, and both the whole command and each line of it are checked.
+
+Deliberately not handled: `CDPATH`, quoted `"~"` (treated like an unquoted `~`), symlinked `..` (paths are resolved physically), `--git-dir`/`--work-tree`, `-C ~`, and directory changes made by sourced scripts, shell functions or aliases.
 
 ## Adding New Hooks
 

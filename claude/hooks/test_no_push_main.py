@@ -37,6 +37,7 @@ hook = _load("no_push_main", "no-push-main.py")
 old_hook = _load("no_push_main_old", "testdata/no-push-main.before-T-2625.py")
 
 REAL_GET_CURRENT_BRANCH = hook.get_current_branch
+REAL_OLD_GET_CURRENT_BRANCH = old_hook.get_current_branch
 
 
 def check(cmd: str, current_branch: str = "feature-x") -> str | None:
@@ -85,7 +86,9 @@ CASES = [
 #   {M} = P/main-repo (on main)          {F} = P/feat-repo (on feature-x)
 #   {S} = P/feat repo (feature-x, space) {F}/sub: a plain subdirectory
 #   {M}/link -> {F}/sub (symlink)
-# HOME is {M}. "session" is the hook process cwd: "M", "F", "P" or "SUB".
+#   {A} = P/tag-repo: on main, with a tag that is also named main
+#   {U} = P/new-repo: on main, no commit yet   {D} = P/detached-repo: detached HEAD
+# HOME is {M}. "session" is the hook process cwd, one of the keys above or "SUB".
 # (command, session, should_block)
 
 # The shape Claude Code uses for commit messages.
@@ -151,6 +154,26 @@ DIR_CASES = [
     ("git -C {F} add -A && git -C {F} commit -m \"fix cd handling\" && git -C {F} push", "M", ALLOW),
     # cd into a directory that is not a repo: git has no branch there
     ("cd {P} && git rebase", "M", ALLOW),
+    # Branch detection in the tracked directory (round 4 review). With a tag
+    # named main, `rev-parse --abbrev-ref HEAD` prints `heads/main`.
+    ("cd {A} && git rebase", "M", BLOCK),
+    ("cd {A} && git rebase", "F", BLOCK),
+    ("cd {A} && git commit --amend", "F", BLOCK),
+    ("cd {A} && git push", "F", BLOCK),
+    ("cd {A} && git push origin HEAD", "F", BLOCK),
+    ("cd {A} && git reset --hard", "F", BLOCK),
+    ("git -C {A} rebase x", "F", BLOCK),
+    ("git rebase", "A", BLOCK),                         # the old hook allows this one
+    ("cd {F} && git rebase", "A", ALLOW),
+    # main without a commit yet is main
+    ("cd {U} && git reset --hard", "F", BLOCK),
+    ("cd {U} && git push", "M", BLOCK),
+    ("git clean -fd", "U", BLOCK),                      # the old hook allows this one
+    # a detached HEAD is on no branch, as before
+    ("cd {D} && git rebase x", "M", ALLOW),
+    ("cd {D} && git push origin HEAD", "M", ALLOW),
+    ("git rebase x", "D", ALLOW),
+    ("cd {M} && git rebase x", "D", BLOCK),
     # The branch read in the tracked directory only holds while no earlier
     # git command in the chain can switch branches (round 3 review). After one
     # that can, later branch-dependent commands block from any session.
@@ -524,6 +547,8 @@ _PREFIXES = [
     "cd {F} && git rebase x main", "cd {F} && git stash branch main", "git checkout main && cd {F}",
     "cd {F} && git fetch", "cd {F} && git stash", "cd {F} && git rebase x", "cd {F} && git add . && git commit -m x",
     "cd {M} && git checkout feature-x", "git checkout main",
+    # tracked directories where branch detection is not the plain case
+    "cd {A}", "cd {U}", "cd {D}", "cd {A} && git fetch",
 ]
 _JOINS = [" && ", "&&", "; ", " || ", " & ", " | ", "\n", " "]
 _OPERATIONS = [
@@ -589,6 +614,28 @@ def run_grammar_cases() -> tuple[list[str], int]:
     return failures, len(not_plain) + len(plain)
 
 
+def run_branch_detection_cases(paths: dict[str, str]) -> list[str]:
+    """What get_current_branch reports in each repository state.
+
+    Whatever the old hook's detection counts as protected must still count.
+    """
+    expected = {
+        "M": "main", "F": "feature-x", "SUB": "feature-x", "P": None,
+        "A": "main",          # the old detection says `heads/main`
+        "U": "main",          # the old detection fails and says None
+        "D": "HEAD",          # detached: unchanged
+        "BARE": "main", "LITERAL": "heads/main",
+    }
+    failures = []
+    for key, branch in expected.items():
+        got = REAL_GET_CURRENT_BRANCH(paths[key])
+        if got != branch:
+            failures.append(f"  branch detection in {key}: expected {branch!r}, got {got!r}")
+        if REAL_OLD_GET_CURRENT_BRANCH(paths[key]) in hook.PROTECTED and got not in hook.PROTECTED:
+            failures.append(f"  branch detection in {key}: protected before, {got!r} now")
+    return failures
+
+
 def run_error_cases(paths: dict[str, str]) -> list[str]:
     """An exception in the new logic gives the Tier B "unknown directory" outcome.
 
@@ -615,6 +662,16 @@ def run_error_cases(paths: dict[str, str]) -> list[str]:
         expect("broken plain_chain", "ls", ALLOW)
     finally:
         hook.plain_chain = real_plain_chain
+
+    # The same when the failure is in checking the steps of a plain chain.
+    real_check_steps = hook.check_steps
+    hook.check_steps = broken
+    try:
+        expect("broken check_steps", "git rebase", BLOCK)
+        expect("broken check_steps", f"cd {paths['F']} && git rebase", BLOCK)
+        expect("broken check_steps", f"cd {paths['F']} && git status", ALLOW)
+    finally:
+        hook.check_steps = real_check_steps
 
     reason = hook.check_command("cd $DIR && git rebase") or ""
     if "git -C <path>" not in reason:
@@ -707,8 +764,13 @@ def run_repo_cases() -> tuple[list[str], int]:
     old_hook.get_current_branch = _memoized(old_hook.get_current_branch)
     with tempfile.TemporaryDirectory() as tmp:
         root = os.path.realpath(tmp)
-        paths = {"M": f"{root}/main-repo", "F": f"{root}/feat-repo", "S": f"{root}/feat repo", "P": root}
-        for path, branch in ((paths["M"], "main"), (paths["F"], "feature-x"), (paths["S"], "feature-x")):
+        paths = {
+            "M": f"{root}/main-repo", "F": f"{root}/feat-repo", "S": f"{root}/feat repo", "P": root,
+            "A": f"{root}/tag-repo", "U": f"{root}/new-repo", "D": f"{root}/detached-repo",
+            "LITERAL": f"{root}/literal-repo", "BARE": f"{root}/bare.git",
+        }
+        repos = [(paths[key], "feature-x" if key in "FS" else "main") for key in ("M", "F", "S", "A", "D", "LITERAL")]
+        for path, branch in repos:
             os.mkdir(path)
             # symbolic-ref instead of `init -b` (git >= 2.28); the -c options
             # keep a system or global config from breaking the commit.
@@ -719,13 +781,25 @@ def run_repo_cases() -> tuple[list[str], int]:
                  "commit", "-q", "--allow-empty", "-m", "i"],
             ):
                 subprocess.run(["git", "-C", path, *args], check=True, env=git_env)
+        for path, args in (
+            (paths["A"], ["tag", "main"]),
+            (paths["D"], ["checkout", "-q", "--detach"]),
+            # a branch that is literally named heads/main, next to main
+            (paths["LITERAL"], ["branch", "heads/main"]),
+            (paths["LITERAL"], ["symbolic-ref", "HEAD", "refs/heads/heads/main"]),
+            (root, ["init", "-q", paths["U"]]),
+            (paths["U"], ["symbolic-ref", "HEAD", "refs/heads/main"]),
+            (root, ["clone", "-q", "--bare", paths["M"], paths["BARE"]]),
+        ):
+            subprocess.run(["git", "-C", path, *args], check=True, env=git_env)
         paths["SUB"] = paths["F"] + "/sub"
         os.mkdir(paths["SUB"])
         os.symlink(paths["SUB"], paths["M"] + "/link")
         os.environ["HOME"] = paths["M"]
         os.environ.pop("PWD", None)
         try:
-            failures = run_dir_cases(paths)
+            failures = run_branch_detection_cases(paths)
+            failures += run_dir_cases(paths)
             differential_failures, checked = run_differential(paths)
             failures += differential_failures
             failures += run_error_cases(paths)
@@ -759,7 +833,7 @@ def main() -> int:
     summary = (
         f"{len(CASES)} pinned-branch cases, {grammar} grammar cases, {len(DIR_CASES)} directory cases, "
         f"{differential} differential checks against the hook from before T-2625, "
-        f"8 error-path, 10 message and 7 symlink checks"
+        f"9 branch-detection, 11 error-path, 10 message and 7 symlink checks"
     )
 
     if failures:

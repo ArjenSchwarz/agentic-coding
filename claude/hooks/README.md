@@ -105,7 +105,7 @@ A `PreToolUse` hook that protects `main`/`master` branches from accidental modif
 
 **How it works:**
 
-The hook receives tool input as JSON on stdin. It checks the command against five categories: git pushes, history rewrites, destructive operations, branch manipulation, and gh CLI commands. For git commands that don't name a branch explicitly, it checks the current branch via `git rev-parse`. For `gh api` calls, it detects mutating intent via HTTP method (`-X DELETE/PATCH/PUT/POST`), field flags (`-f`/`-F`), `--input`, or GraphQL mutations, and blocks those targeting protected branch refs. If blocked, it exits non-zero with a message on stderr, which Claude sees and respects.
+The hook receives tool input as JSON on stdin. It checks the command against five categories: git pushes, history rewrites, destructive operations, branch manipulation, and gh CLI commands. For git commands that don't name a branch explicitly, it reads the current branch from `HEAD` (`git rev-parse --abbrev-ref HEAD`, and `git symbolic-ref HEAD` where that answer is not a protected branch). A tag that is also named `main` does not hide the branch, and `main` without a commit yet counts as `main`. A detached `HEAD` is on no branch. For `gh api` calls, it detects mutating intent via HTTP method (`-X DELETE/PATCH/PUT/POST`), field flags (`-f`/`-F`), `--input`, or GraphQL mutations, and blocks those targeting protected branch refs. If blocked, it exits non-zero with a message on stderr, which Claude sees and respects.
 
 **Which directory a git command runs in:**
 
@@ -162,7 +162,7 @@ After a `cd`, a command in the chain that is not `git ...` itself but mentions a
 
 `test_no_push_main.py` checks the invariant against a frozen copy of the old hook (`testdata/no-push-main.before-T-2625.py`). An error in the new logic gives the Tier B "unknown directory" result.
 
-When a block rests on a directory or branch the hook is not sure of, the message says so instead of naming a branch ("while on what may be a protected branch"), and it names the two ways out: `git -C <path> ...` on its own, or a plain `cd /abs/path && git ...` chain.
+When a block rests on a directory or branch the hook is not sure of, the message says so instead of naming a branch ("while on what may be a protected branch"), and says what works: run the git command on its own with `git -C <path> ...`. It adds that a plain `cd /abs/path && git ...` chain is followed until a git command in it can switch branches.
 
 **Accepted false positives:** Tier B does not parse the command, so it blocks branch-dependent git commands on a feature branch when the directory only looks uncertain:
 
@@ -179,13 +179,15 @@ This is deliberate. Do not add shell parsing to Tier B to avoid these: an earlie
 **Not covered:**
 
 - A shell function or alias named `cd` or `git` itself. A chain of only `cd` and `git` commands is trusted to run the real ones.
-- What git itself runs: git aliases, `rebase --exec`, git hooks.
+- What git itself runs: git aliases, `rebase --exec`, git hooks, `push --exec` / `--receive-pack`. The subcommands listed under Tier A cannot switch branches themselves, but a hook or helper program they start can do anything.
+- The `cwd` field of the hook input. Relative `cd` and `-C` paths resolve against the working directory of the hook process. The hook assumes that is the directory the command will start in.
 - From a feature-branch session, a function or alias that changes directory into a protected checkout (`cd <feature2> && z main && git rebase`). The hook did not catch this before either; the session check only guarantees that nothing it used to block gets through.
 
 **Gaps that predate this change:**
 
 The old checks have limits that have nothing to do with `cd`. Tier B is those checks, so it has the same limits. They are left alone here because the invariant depends on the old procedure staying as it was; they need their own ticket.
 
+- A detached `HEAD` counts as no branch, so a rebase of `main` that has stopped on a conflict is not protected while it is in progress.
 - The branch is read before the command runs, so a switch earlier in the same command is not seen: `git checkout main && git push` from a feature-branch session. Tier A closes this only after a `cd`.
 - No split on `&`, `|` or newlines: `git push origin HEAD:main & git status`, `true | git push`, and a `git push` on the second line of a command are not detected.
 - Trailing text after an explicit push: `git push origin main 2>&1`, `git push origin main | tail`, `git push origin main # comment`.

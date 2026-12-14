@@ -40,9 +40,10 @@ UNKNOWN_DIR = "<unknown directory>"
 UNKNOWN_BRANCH = "what may be a protected branch"
 UNKNOWN_HINT = (
     " The hook could not tell which directory or branch this git command runs"
-    " on. Run it on its own as `git -C <path> ...`, or in a plain"
-    " `cd /abs/path && git ...` chain: nothing but `cd` and `git` commands"
-    " joined by `&&`, with no branch switch before it."
+    " on. Run the git command on its own as `git -C <path> ...`. A plain"
+    " `cd /abs/path && git ...` chain (only `cd` and `git` commands joined by"
+    " `&&`) is also followed, until a git command in it can switch branches"
+    " (`checkout`, `switch`, a rebase with options or two arguments)."
 )
 
 
@@ -87,20 +88,28 @@ def extract_git_cwd(cmd: str) -> str | None:
     return matches[-1] if matches else None
 
 
-def get_current_branch(cwd: str | None = None):
-    if cwd == UNKNOWN_DIR:
-        return UNKNOWN_BRANCH
+def _git_output(args: list[str], cwd: str | None) -> str | None:
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            cwd=cwd,
-        )
+        result = subprocess.run(["git", *args], capture_output=True, text=True, timeout=5, cwd=cwd)
         return result.stdout.strip() if result.returncode == 0 else None
     except Exception:
         return None
+
+
+def get_current_branch(cwd: str | None = None):
+    if cwd == UNKNOWN_DIR:
+        return UNKNOWN_BRANCH
+    # The answer from before T-2625. It stands whenever it is a protected
+    # branch, so nothing that counted as protected stops counting.
+    abbrev = _git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd)
+    if abbrev in PROTECTED:
+        return abbrev
+    # --abbrev-ref prints `heads/main` when a tag named `main` exists, and
+    # fails on a branch without commits. The symbolic ref is exact for both.
+    ref = _git_output(["symbolic-ref", "-q", "HEAD"], cwd)
+    if ref and ref.startswith("refs/heads/"):
+        return ref[len("refs/heads/"):]
+    return abbrev
 
 
 def on_protected_branch(cwd: str | None = None):
@@ -512,22 +521,8 @@ def plain_chain(command: str) -> list[tuple[str, str | None, bool]] | None:
     return steps
 
 
-def check_command(command: str) -> str | None:
-    """Return a reason string if the command should be blocked, None otherwise."""
-    unknown = bool(_DIR_CHANGE_WORD.search(command) or _GIT_DIR_OVERRIDE.search(command))
-    try:
-        steps = plain_chain(command)
-    except Exception:  # a bug or an odd path (e.g. a NUL byte) must not allow
-        steps, unknown = None, True
-
-    if steps is None:
-        # Tier B. check_parts(command) is the hook from before T-2625, so
-        # nothing it blocked can get through. With an unknown directory the
-        # second call can only add blocks, and its wording does not claim to
-        # know the branch.
-        old = check_parts(command)
-        return (check_parts(command, UNKNOWN_DIR) or old) if unknown else old
-
+def check_steps(steps: list[tuple[str, str | None, bool]]) -> str | None:
+    """Check the steps of a plain chain (Tier A), each in its own directory."""
     for text, directory, session_too in steps:
         reason = check_parts(text, directory)
         if not reason and session_too:
@@ -538,6 +533,25 @@ def check_command(command: str) -> str | None:
         if reason:
             return reason
     return None
+
+
+def check_command(command: str) -> str | None:
+    """Return a reason string if the command should be blocked, None otherwise."""
+    unknown = bool(_DIR_CHANGE_WORD.search(command) or _GIT_DIR_OVERRIDE.search(command))
+    try:
+        steps = plain_chain(command)
+        if steps is not None:
+            return check_steps(steps)
+    except Exception:
+        # A bug or an odd path (e.g. a NUL byte) must not allow. Tier B with
+        # an unknown directory blocks whatever a plain chain could block.
+        unknown = True
+
+    # Tier B. check_parts(command) is the hook from before T-2625, so nothing
+    # it blocked can get through. With an unknown directory the second call
+    # can only add blocks, and its wording does not claim to know the branch.
+    old = check_parts(command)
+    return (check_parts(command, UNKNOWN_DIR) or old) if unknown else old
 
 
 def main():

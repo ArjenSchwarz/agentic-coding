@@ -8,6 +8,8 @@ Blocks:
 - git history rewriting: reset --hard, rebase, commit --amend
 - git destructive operations: checkout ., restore ., clean -f
 - git branch manipulation: branch -D/-f, push --delete, push origin :main
+- cwd-dependent checks use the directory of a preceding `cd`; if it cannot be
+  resolved statically they assume a protected branch (see README)
 - gh CLI: API calls that modify refs/branches/protection, repo deletion,
   admin merges, force syncs, and mutating gh api calls targeting protected branches
 """
@@ -15,11 +17,19 @@ Blocks:
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 
 PROTECTED = {"main", "master"}
+
+# Stand-in for a working directory we cannot determine statically (see
+# _resolve_cd). get_current_branch reports it as a protected branch, so every
+# cwd-dependent check (bare push, rebase, reset --hard, commit --amend, ...)
+# blocks. Commands that name their target explicitly are unaffected.
+UNKNOWN_DIR = "<unresolved directory>"
 
 # Regex matching git global options that take an argument (flag + value).
 # These appear between `git` and the subcommand and must be stripped
@@ -59,6 +69,8 @@ def extract_git_cwd(cmd: str) -> str | None:
 
 
 def get_current_branch(cwd: str | None = None):
+    if cwd == UNKNOWN_DIR:
+        return sorted(PROTECTED)[0]
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -278,17 +290,93 @@ def check_gh_commands(cmd: str) -> str | None:
     return None
 
 
-def _split_compound_command(command: str) -> list[str]:
-    """Split a compound shell command on &&, ||, and ; into individual commands.
+def _split_compound_command(command: str) -> list[tuple[str, str]]:
+    """Split a compound shell command into (operator, part) pairs.
 
-    Uses a simple split that handles the common case of chained commands.
-    Does not attempt to parse full shell syntax (subshells, pipes, etc.)
-    since those are rare in the tool-use context.
+    The operator is the separator (&&, ||, ;, &, newline) that precedes the
+    part; it is "" for the first part. Uses a simple split that handles the
+    common case of chained commands. Does not attempt to parse full shell
+    syntax (quotes, subshells, pipes, etc.) since those are rare in the
+    tool-use context; see _CD_WORD for how directory changes cope with that.
     """
-    # Split on && || ; but not inside quoted strings.
-    # For robustness, split on the operators and strip each part.
-    parts = re.split(r"\s*(?:&&|\|\||;)\s*", command)
-    return [p.strip() for p in parts if p.strip()]
+    tokens = re.split(r"\s*(&&|\|\||;|&|\n)\s*", command)
+    result = []
+    for i in range(0, len(tokens), 2):
+        if tokens[i].strip():
+            result.append((tokens[i - 1] if i else "", tokens[i].strip()))
+    return result
+
+
+# A directory-changing command anywhere in a part, including inside a
+# subshell, group or pipeline.
+_CD_WORD = re.compile(r"(?:^|[\s(){};&|`])(?:cd|pushd|popd)(?=$|[\s(){};&|`])")
+# Shell syntax that means a `cd` part is not a plain, standalone `cd <path>`.
+_NOT_PLAIN_CD = re.compile(r"[|(){}<>$`*?\[]")
+
+
+def _resolve_cd(part: str, base: str | None) -> str | None:
+    """Return the directory a plain `cd` part moves to, or None if unknown.
+
+    `base` is the directory before the cd (None means the session cwd).
+    Handled: absolute and relative paths, `~`, bare `cd` (HOME), `--`/-L/-P.
+    Unknown (None): variables, command substitution, globs, quotes that fail
+    to parse, `cd -`, other options, extra arguments, pushd/popd, and any cd
+    combined with pipes, redirects, groups or subshells.
+    """
+    if _NOT_PLAIN_CD.search(part):
+        return None
+    try:
+        words = shlex.split(part)
+    except ValueError:
+        return None
+    if words[0] != "cd":
+        return None
+    args = [w for w in words[1:] if w not in ("--", "-L", "-P")]
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        return None
+    arg = os.path.expanduser(args[0] if args else "~")
+    if arg.startswith("~") or (base == UNKNOWN_DIR and not os.path.isabs(arg)):
+        return None
+    return os.path.realpath(os.path.join(base or os.getcwd(), arg))
+
+
+def _update_dirs(dirs: set, op: str, next_op: str, part: str) -> set:
+    """Return the set of directories the next command may run in.
+
+    `dirs` holds every directory the previous parts may have left us in
+    (None is the session cwd). The set has more than one entry when a cd may
+    not have run, so callers check each one and block if any is protected.
+    """
+    if not _CD_WORD.search(part):
+        return dirs
+    new = set()
+    for base in dirs:
+        target = _resolve_cd(part, base)
+        if target is None:
+            # Not statically resolvable: assume the worst. UNKNOWN_DIR alone
+            # covers every other directory because it is always "protected".
+            return {UNKNOWN_DIR}
+        # A cd to a missing directory fails and leaves us where we were.
+        new.add(target if os.path.isdir(target) else base)
+    # `cd X || cmd` runs cmd only if the cd failed; `cmd || cd X` may skip the
+    # cd. Either way the old directory stays possible.
+    return dirs | new if "||" in (op, next_op) else new
+
+
+def _git_dirs(cmd: str, dirs: set) -> list:
+    """Directories to run branch detection in for one git command."""
+    c = extract_git_cwd(cmd)  # `-C` on the git command beats the cd
+    result = []
+    for d in dirs:
+        if c is None:
+            cwd = d
+        elif os.path.isabs(c) or d is None:
+            cwd = c
+        else:
+            cwd = UNKNOWN_DIR if d == UNKNOWN_DIR else os.path.join(d, c)
+        if cwd not in result:
+            result.append(cwd)
+    return result
 
 
 def check_command(command: str) -> str | None:
@@ -296,24 +384,30 @@ def check_command(command: str) -> str | None:
     git_checks = [check_push, check_history_rewrite, check_destructive, check_branch_manipulation]
     gh_checks = [check_gh_commands]
 
-    for part in _split_compound_command(command):
+    parts = _split_compound_command(command)
+    dirs: set = {None}  # None is the session cwd
+    for i, (op, part) in enumerate(parts):
         cmd = " ".join(part.split())
+        next_op = parts[i + 1][0] if i + 1 < len(parts) else ""
+        dirs = _update_dirs(dirs, op, next_op, cmd)
 
         if re.search(r"\bgit\b", cmd):
-            # Extract `-C <path>` from the original command so branch
-            # detection runs in the worktree the git command actually
-            # operates on, not the shell's cwd.
-            cwd = extract_git_cwd(cmd)
             # Normalize away global git options like -C, --git-dir, -c so that
             # `git -C /some/path push` is checked the same as `git push`.
             normalized = strip_git_global_opts(cmd)
-            for check in git_checks:
-                if check is check_branch_manipulation:
-                    reason = check(normalized)
-                else:
-                    reason = check(normalized, cwd)
-                if reason:
-                    return reason
+            for cwd in _git_dirs(cmd, dirs):
+                for check in git_checks:
+                    if check is check_branch_manipulation:
+                        reason = check(normalized)
+                    else:
+                        reason = check(normalized, cwd)
+                    if reason:
+                        if cwd == UNKNOWN_DIR:
+                            reason += (
+                                " (the working directory is unknown after a cd/pushd/"
+                                "popd/subshell; use `git -C <path>` or a plain `cd <path>`)"
+                            )
+                        return reason
 
         if re.search(r"\bgh\b", cmd):
             for check in gh_checks:

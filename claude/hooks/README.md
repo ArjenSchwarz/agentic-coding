@@ -107,6 +107,23 @@ A `PreToolUse` hook that protects `main`/`master` branches from accidental modif
 
 The hook receives tool input as JSON on stdin. It checks the command against five categories: git pushes, history rewrites, destructive operations, branch manipulation, and gh CLI commands. For git commands that don't name a branch explicitly, it checks the current branch via `git rev-parse`. For `gh api` calls, it detects mutating intent via HTTP method (`-X DELETE/PATCH/PUT/POST`), field flags (`-f`/`-F`), `--input`, or GraphQL mutations, and blocks those targeting protected branch refs. If blocked, it exits non-zero with a message on stderr, which Claude sees and respects.
 
+**Directory tracking (`cd` in compound commands):**
+
+Branch detection runs in the directory the git command will actually run in. `git -C <path>` wins; otherwise the hook follows `cd` through `&&`, `;`, `&` and newlines, so `cd <feature-worktree> && git rebase` is checked against the feature worktree and `cd <main-checkout> && git rebase` against main. Relative paths resolve against the previous directory; `~` and bare `cd` use `$HOME`.
+
+When the directory cannot be determined, the hook assumes a protected branch for cwd-dependent checks (bare push, `HEAD` push, rebase, `reset --hard`, `commit --amend`, destructive ops). A false positive is accepted, a false negative is not. Commands that name their target (`git push origin feature-x`, `git status`) are not affected.
+
+| Case | Behaviour |
+|---|---|
+| `cd <missing dir>` | cd treated as not run; the previous directory stays in effect |
+| `cd X \|\| git ...`, `git ... \|\| cd X` | cd may or may not have run: both directories are checked |
+| `cd $DIR`, `cd $(...)`, `` cd `...` ``, globs, `cd -`, extra args | unresolved, assume protected |
+| `pushd`, `popd` | unresolved, assume protected |
+| `( cd X && ... )`, `{ cd X; }`, `cd X \| git ...`, any `cd` word inside a part with pipes/redirects | unresolved, assume protected (also when the cd would not have carried over) |
+| a later plain `cd <path>` | recovers: the new path is used again |
+
+Deliberately not handled: `CDPATH`, quoted `"~"` (treated like an unquoted `~`), symlinked `..` (paths are resolved physically), `--git-dir`/`--work-tree`, `-C ~`, and the word `cd` appearing inside an argument or quoted string (treated as a cd, so it blocks later cwd-dependent checks in that command).
+
 ## Adding New Hooks
 
 1. Add the hook script to this directory

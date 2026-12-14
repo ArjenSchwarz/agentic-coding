@@ -14,8 +14,9 @@ Blocks:
 Which directory a git command runs in (T-2625), see README.md:
 - Tier A, a plain chain (simple commands joined only by `&&`, nothing for the
   shell to expand): every `cd` is followed exactly, and each git command is
-  checked against the directory it runs in. Only a chain made of nothing but
-  `cd` and `git` commands can pass where the session directory would block.
+  checked against the directory it runs in. A command can pass where the
+  session directory would block only if the chain so far is nothing but `cd`
+  and git commands that cannot switch branches.
 - Tier B, everything else: the checks run against the session directory, as
   they did before the hook followed `cd`. If the command also mentions a
   directory change, the directory is unknown and every check that depends on
@@ -33,13 +34,21 @@ import sys
 PROTECTED = {"main", "master"}
 
 # Stands in for the directory of a git command when the hook cannot tell where
-# it runs. Branch detection then reports a protected branch.
+# it runs, or which branch will be checked out there by then. Branch detection
+# then reports UNKNOWN_BRANCH, which counts as protected.
 UNKNOWN_DIR = "<unknown directory>"
+UNKNOWN_BRANCH = "what may be a protected branch"
 UNKNOWN_HINT = (
-    " (The hook cannot tell which directory this runs in, so it assumed a"
-    " protected branch. Run the git command on its own with `git -C <path> ...`,"
-    " or in a plain `cd /path && git ...` chain.)"
+    " The hook could not tell which directory or branch this git command runs"
+    " on. Run it on its own as `git -C <path> ...`, or in a plain"
+    " `cd /abs/path && git ...` chain: nothing but `cd` and `git` commands"
+    " joined by `&&`, with no branch switch before it."
 )
+
+
+def is_protected(branch: str | None) -> bool:
+    return branch in PROTECTED or branch == UNKNOWN_BRANCH
+
 
 # Regex matching git global options that take an argument (flag + value).
 # These appear between `git` and the subcommand and must be stripped
@@ -80,7 +89,7 @@ def extract_git_cwd(cmd: str) -> str | None:
 
 def get_current_branch(cwd: str | None = None):
     if cwd == UNKNOWN_DIR:
-        return sorted(PROTECTED)[0]
+        return UNKNOWN_BRANCH
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -97,7 +106,7 @@ def get_current_branch(cwd: str | None = None):
 def on_protected_branch(cwd: str | None = None):
     """Return the branch name if on a protected branch, else None."""
     current = get_current_branch(cwd)
-    return current if current in PROTECTED else None
+    return current if is_protected(current) else None
 
 
 def resolve_push_target(refspec: str, cwd: str | None = None) -> str | None:
@@ -153,7 +162,7 @@ def check_push(cmd: str, cwd: str | None = None) -> str | None:
 
     target_branch = resolve_push_target(refspec, cwd) if refspec else None
 
-    if target_branch in PROTECTED:
+    if is_protected(target_branch):
         if is_force:
             return f"Force push to {target_branch} is not allowed."
         return f"Pushing to {target_branch} is not allowed. Use a feature branch and a PR."
@@ -350,7 +359,7 @@ def check_parts(command: str, directory: str | None = None) -> str | None:
                 else:
                     reason = check(normalized, cwd)
                 if reason:
-                    return reason + (UNKNOWN_HINT if cwd == UNKNOWN_DIR else "")
+                    return reason + (UNKNOWN_HINT if UNKNOWN_BRANCH in reason else "")
 
         if re.search(r"\bgh\b", cmd):
             for check in gh_checks:
@@ -388,6 +397,11 @@ _NOT_PLAIN = frozenset(
     "unsetopt shopt alias unalias hash enable disable trap read "
     "env sudo bash sh zsh".split()
 )
+
+# Git subcommands that leave HEAD on the branch it is on, whatever their
+# options. Anything else (checkout, switch, branch, worktree, symbolic-ref,
+# reset, an alias, ...) is treated as able to switch branches.
+_KEEPS_BRANCH = frozenset("add commit status diff log show fetch pull merge push".split())
 
 # Text that means the hook cannot know where a git command runs (Tier B).
 _GIT_DIR_OVERRIDE = re.compile(r"GIT_DIR|GIT_WORK_TREE|--git-dir|--work-tree")
@@ -432,23 +446,44 @@ def cd_target(cwd: str | None, args: list[str]) -> str | None:
     return logical
 
 
-def plain_chain(command: str) -> list[tuple[str, str | None]] | None:
-    """Tier A: return [(simple command, directory it runs in)], or None.
+def keeps_branch(args: list[str]) -> bool:
+    """True if `git <args>` certainly leaves HEAD on the branch it is on.
 
-    None means the command is not a plain chain. The directory is None until
-    the chain leaves the session directory, then the path of the last `cd`.
+    `args` starts at the subcommand, so an option before it is not on the list.
+    """
+    if args[:1] == ["rebase"]:
+        # Only `git rebase [<upstream>]`: `git rebase <upstream> <branch>`
+        # switches to <branch>, and --continue / --abort finish a rebase that
+        # may have started that way.
+        return len(args) <= 2 and all(word[0] not in "-'\"" for word in args[1:])
+    if args[:1] == ["stash"]:
+        # `git stash branch <name>` creates and checks out a branch.
+        return not any(word.strip("'\"") == "branch" for word in args)
+    return bool(args) and args[0] in _KEEPS_BRANCH
 
-    The tracked directory replaces the session directory only while every
-    command so far is `cd` or `git`. Any other command might be a function or
-    alias that changes directory, so after one a git command is listed twice,
-    with the tracked directory and with the session directory, and has to
-    pass both. A command after a `cd` that is not `git ...` itself gets
-    UNKNOWN_DIR: if its text mentions a git operation, something else decides
-    where that runs.
+
+def plain_chain(command: str) -> list[tuple[str, str | None, bool]] | None:
+    """Tier A: return [(simple command, directory, session too)], or None.
+
+    None means the command is not a plain chain. Until the first `cd`, the
+    directory is None: the session directory, as before T-2625. After a `cd`,
+    a step is one of:
+
+    - (git command, path of the last `cd`, False): exact. Only when every
+      command so far is `cd` or a git command that cannot switch branches, so
+      the branch the hook reads in that directory is the one git will be on.
+    - (git command, path, True): some other command ran before it, and it
+      might be a function or alias that changes directory. The command has to
+      pass in the tracked directory and in the session directory.
+    - (git command, UNKNOWN_DIR, False): an earlier git command may have
+      switched branches, or this one is a rebase that may act on another branch.
+    - (other command, UNKNOWN_DIR, False): if its text mentions a git
+      operation, something else decides where that runs.
     """
     if not _PLAIN_CHAIN.fullmatch(command) or _GIT_DIR_OVERRIDE.search(command):
         return None
-    steps, words, cwd, only_cd_and_git = [], [], None, True
+    steps, words, cwd = [], [], None
+    only_cd_and_git = branch_kept = True
     for token in _TOKEN.findall(command) + ["&&"]:
         if token != "&&":
             words.append(token)
@@ -462,13 +497,17 @@ def plain_chain(command: str) -> list[tuple[str, str | None]] | None:
                 return None
         elif name != "git":
             only_cd_and_git = False
-            steps.append((text, cwd and UNKNOWN_DIR))
+            steps.append((text, cwd and UNKNOWN_DIR, False))
         elif "-C" in text and not _GIT_C.fullmatch(text):
             return None
         else:
-            steps.append((text, cwd))
-            if cwd and not only_cd_and_git:
-                steps.append((text, None))
+            args = words[3:] if words[1:2] == ["-C"] else words[1:]
+            keeps = keeps_branch(args)
+            if cwd and (not branch_kept or (args[:1] == ["rebase"] and not keeps)):
+                steps.append((text, UNKNOWN_DIR, False))
+            else:
+                steps.append((text, cwd, bool(cwd) and not only_cd_and_git))
+            branch_kept = branch_kept and keeps
         words = []
     return steps
 
@@ -482,12 +521,20 @@ def check_command(command: str) -> str | None:
         steps, unknown = None, True
 
     if steps is None:
-        # Tier B. The first call is the hook from before T-2625, so nothing it
-        # blocked can get through; the second can only add blocks.
-        return check_parts(command) or (check_parts(command, UNKNOWN_DIR) if unknown else None)
+        # Tier B. check_parts(command) is the hook from before T-2625, so
+        # nothing it blocked can get through. With an unknown directory the
+        # second call can only add blocks, and its wording does not claim to
+        # know the branch.
+        old = check_parts(command)
+        return (check_parts(command, UNKNOWN_DIR) or old) if unknown else old
 
-    for text, directory in steps:
+    for text, directory, session_too in steps:
         reason = check_parts(text, directory)
+        if not reason and session_too:
+            # A block from the session directory, which may not be where this
+            # runs, is worded for an unknown directory.
+            session = check_parts(text)
+            reason = session and (check_parts(text, UNKNOWN_DIR) or session)
         if reason:
             return reason
     return None

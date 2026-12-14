@@ -121,7 +121,17 @@ Some checks depend on the current branch: a bare `git push`, a push of `HEAD`, `
 
 A shell can read such a command in only one way, and a command in a `&&` chain runs only if every `cd` before it succeeded. So each `git ...` command is checked against the directory of the last `cd` before it (`git -C <path>` still wins for its own command, resolved against that directory).
 
-The tracked directory replaces the session directory only while every command in the chain so far is `cd` or `git`. Any other command could be a shell function or alias that changes directory (`z`, `take`), which the hook cannot see. Once one has appeared, a git command after a `cd` must pass against both the tracked directory and the session directory:
+The hook reads the branch of that directory before the command runs. That answer is exact, and replaces the session directory, only while every earlier command in the chain is one of:
+
+- `cd`, in the form above;
+- a git command that cannot move `HEAD` to another branch, written as `git <subcommand> ...` or `git -C <plain path> <subcommand> ...` with one of these subcommands: `add`, `commit`, `status`, `diff`, `log`, `show`, `fetch`, `pull`, `merge`, `push`, `rebase` (only as `git rebase` or `git rebase <upstream>`) and `stash` (except `stash branch`).
+
+Anything else ends the exact tracking for the rest of the chain:
+
+- After a git command that is not on the list (`checkout`, `switch`, `branch`, `worktree`, `symbolic-ref`, `reset`, an option before the subcommand, an alias, ...), the branch may have changed. Every later branch-dependent check is done with an unknown directory, so it blocks. A rebase that is not `git rebase [<upstream>]` (`git rebase <upstream> <branch>`, `--continue`) is treated this way itself, because it can act on another branch.
+- After any other command (`make`, `npm`, a shell function or alias such as `z` that could change directory), a git command must pass against both the tracked directory and the session directory.
+
+Before the first `cd` nothing changes: commands are checked against the session directory as before.
 
 | Command | Session on | Result |
 |---|---|---|
@@ -130,8 +140,13 @@ The tracked directory replaces the session directory only while every command in
 | `cd <feature-worktree> && git -C <main-checkout> rebase` | any | blocked |
 | `cd <dir outside any repo> && git rebase` | any | allowed (git fails there) |
 | `git commit -m "fix cd handling" && git push` | a feature branch | allowed (no `cd` command, only the word) |
-| `cd <feature-worktree> && git add . && git commit -m "x" && git push` | `main` | allowed (only `cd` and `git`) |
-| `cd <feature-worktree> && make test && git push` | `main` | blocked (`make` is neither, so the session counts too) |
+| `cd <feature-worktree> && git add . && git commit -m "x" && git push` | `main` | allowed |
+| `cd <feature-worktree> && git fetch && git rebase origin/main && git push --force-with-lease` | `main` | allowed |
+| `cd <feature-worktree> && git stash && git rebase origin/main && git stash pop` | `main` | allowed |
+| `cd <feature-checkout> && git checkout main && git rebase origin/main` | any | blocked (`checkout` can switch branches) |
+| `cd <feature-checkout> && git rebase origin/main main` | any | blocked (rebases `main`) |
+| `cd <feature-worktree> && git checkout -b topic && git push -u origin topic` | any | allowed (the push names its target) |
+| `cd <feature-worktree> && make test && git push` | `main` | blocked (`make` is neither `cd` nor `git`, so the session counts too) |
 | `cd <feature-worktree> && make test && git push` | another feature branch | allowed |
 | `cd <main-checkout> && make test && git push` | a feature branch | blocked |
 
@@ -139,12 +154,15 @@ After a `cd`, a command in the chain that is not `git ...` itself but mentions a
 
 *Tier B: everything else.* The command is checked against the session directory by the same procedure the hook used before it followed `cd` (`check_parts`). On top of that, the directory is treated as unknown when the raw command text contains the word `cd`, `chdir`, `pushd` or `popd`, or `GIT_DIR`, `GIT_WORK_TREE`, `--git-dir` or `--work-tree`. With an unknown directory every branch-dependent check blocks, and the message says to run the git command on its own with `git -C <path>` or in a plain `cd /path && git ...` chain. Commands that name their target (`git push origin feature-x`) and commands without such a git operation are unaffected.
 
-**Invariant:** the hook blocks everything it blocked before it followed `cd`, with one exception: a plain chain made of nothing but `cd` and `git` commands, where it knows the directory each git command runs in. This holds by construction, not through the list of excluded first words:
+**Invariant:** the hook blocks everything it blocked before it followed `cd`, with one exception: a git command in a plain chain where every earlier command is a `cd` or a git command from the list above. Only there does the hook know both the directory and the branch the command will run on. This holds by construction, not through the list of excluded first words:
 
 - Tier B runs the old procedure unchanged and can only add blocks.
-- A plain chain that contains any other command still checks every git command against the session directory, as the old procedure did.
+- In a plain chain, a command other than `cd` and `git` keeps the session directory in the check, as the old procedure had it.
+- In a plain chain, a git command that is not on the list makes every later branch-dependent check block.
 
 `test_no_push_main.py` checks the invariant against a frozen copy of the old hook (`testdata/no-push-main.before-T-2625.py`). An error in the new logic gives the Tier B "unknown directory" result.
+
+When a block rests on a directory or branch the hook is not sure of, the message says so instead of naming a branch ("while on what may be a protected branch"), and it names the two ways out: `git -C <path> ...` on its own, or a plain `cd /abs/path && git ...` chain.
 
 **Accepted false positives:** Tier B does not parse the command, so it blocks branch-dependent git commands on a feature branch when the directory only looks uncertain:
 
@@ -152,6 +170,7 @@ After a `cd`, a command in the chain that is not `git ...` itself but mentions a
 - a commit message in a heredoc or `$(...)` that contains the word `cd`, followed by a bare `git push` in the same command
 - `echo 'run cd x'; git push`, or a file named `ci-cd.yml` in such a command: the word match is on the raw text
 - `cd <main-checkout>; git -C <feature-worktree> rebase`: `-C` does not rescue an unknown directory
+- in a plain chain: `cd <feature> && make test && git push` from a session on `main`, and `cd <feature> && git checkout -b topic && git push -u origin HEAD` or `cd <feature> && git reset --hard x && git push --force-with-lease` from any session
 
 Run the git command on its own, use `git -C <path>`, or write a plain chain.
 
@@ -167,6 +186,7 @@ This is deliberate. Do not add shell parsing to Tier B to avoid these: an earlie
 
 The old checks have limits that have nothing to do with `cd`. Tier B is those checks, so it has the same limits. They are left alone here because the invariant depends on the old procedure staying as it was; they need their own ticket.
 
+- The branch is read before the command runs, so a switch earlier in the same command is not seen: `git checkout main && git push` from a feature-branch session. Tier A closes this only after a `cd`.
 - No split on `&`, `|` or newlines: `git push origin HEAD:main & git status`, `true | git push`, and a `git push` on the second line of a command are not detected.
 - Trailing text after an explicit push: `git push origin main 2>&1`, `git push origin main | tail`, `git push origin main # comment`.
 - `-C` forms the hook does not read: `git -C ~/x rebase`, `git -C "<path>" rebase`, and `git commit --amend -C HEAD` (the `HEAD` is taken for a directory).

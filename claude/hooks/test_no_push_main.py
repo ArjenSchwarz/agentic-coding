@@ -151,6 +151,58 @@ DIR_CASES = [
     ("git -C {F} add -A && git -C {F} commit -m \"fix cd handling\" && git -C {F} push", "M", ALLOW),
     # cd into a directory that is not a repo: git has no branch there
     ("cd {P} && git rebase", "M", ALLOW),
+    # The branch read in the tracked directory only holds while no earlier
+    # git command in the chain can switch branches (round 3 review). After one
+    # that can, later branch-dependent commands block from any session.
+    ("cd {F} && git checkout main && git rebase origin/main", "M", BLOCK),
+    ("cd {F} && git switch main && git push", "M", BLOCK),
+    ("cd {F} && git checkout main && git reset --hard origin/main", "M", BLOCK),
+    ("cd {F} && git checkout --ignore-other-worktrees main && git rebase x", "M", BLOCK),
+    ("cd {F} && git checkout -B main && git push", "M", BLOCK),
+    ("cd {F} && git branch -m main && git push", "M", BLOCK),
+    ("cd {F} && git symbolic-ref HEAD refs/heads/main && git push", "M", BLOCK),
+    ("cd {F} && git checkout main && git push", "S", BLOCK),
+    ("cd {F} && git switch main && git commit --amend", "F", BLOCK),
+    ("cd {F} && git checkout main && git add . && git commit -m x && git push", "M", BLOCK),
+    ("git checkout main && cd {F} && git push", "M", BLOCK),
+    ("cd {F} && git -C {F} checkout main && git push", "M", BLOCK),
+    ("cd {F} && git 'checkout' main && git push", "M", BLOCK),
+    ("cd {F} && git --no-pager log && git push", "M", BLOCK),      # option before the subcommand
+    ("cd {F} && git lg && git push", "M", BLOCK),                  # unknown subcommand or alias
+    ("cd {F} && git reset --hard origin/main && git push --force-with-lease", "M", BLOCK),
+    ("cd {F} && git worktree add ../x && git push", "M", BLOCK),
+    ("cd {F} && git checkout -b topic && git push -u origin HEAD", "M", BLOCK),
+    # ... what does not depend on the branch still passes
+    ("cd {F} && git checkout -b topic && git push -u origin topic", "M", ALLOW),
+    ("cd {F} && git checkout main && git status", "M", ALLOW),
+    # the first git command after the cd has no earlier git command
+    ("cd {F} && git reset --hard origin/main", "M", ALLOW),
+    ("cd {F} && git checkout .", "M", ALLOW),
+    # commands that cannot switch branches keep the tracking exact
+    ("cd {F} && git fetch && git rebase origin/main && git push --force-with-lease", "M", ALLOW),
+    ("cd {F} && git add . && git commit -m \"x\" && git push", "M", ALLOW),
+    ("cd {F} && git pull --rebase && git push", "M", ALLOW),
+    ("cd {F} && git merge origin/main && git push", "M", ALLOW),
+    ("cd {F} && git -C {F} status && git push", "M", ALLOW),
+    ("cd {F} && git status && git diff && git log -1 && git show && git commit --amend", "M", ALLOW),
+    ("cd {M} && git fetch && git rebase origin/main", "F", BLOCK),
+    # stash: everything but `stash branch`, which checks out a new branch
+    ("cd {F} && git stash && git rebase origin/main && git stash pop", "M", ALLOW),
+    ("cd {F} && git stash && git rebase origin/main && git stash pop && git push", "M", ALLOW),
+    ("cd {F} && git stash branch main && git push", "M", BLOCK),
+    ("cd {F} && git stash 'branch' main && git push", "M", BLOCK),
+    # rebase: only `git rebase <upstream>`. With a second argument it switches
+    # to that branch, so it is not exact itself either.
+    ("cd {F} && git rebase origin/main main", "M", BLOCK),
+    ("cd {F} && git rebase origin/main main && git push", "M", BLOCK),
+    ("cd {F} && git rebase --onto a b main", "M", BLOCK),
+    ("cd {F} && git rebase --continue", "M", BLOCK),
+    ("cd {F} && git rebase -i origin/main && git push", "M", BLOCK),
+    ("cd {F} && git rebase 'origin/main' && git push", "M", BLOCK),
+    ("git -C {F} rebase --continue", "M", ALLOW),                  # no cd: as before
+    # without a cd nothing changes: the session directory, as before
+    ("git checkout -b topic && git push -u origin HEAD", "F", ALLOW),
+    ("git checkout -b topic && git commit --amend", "F", ALLOW),
     # the words cd/pushd/popd as text in a plain chain are not a cd
     ('git commit -m "fix cd handling" && git push', "F", ALLOW),
     ('git commit -m "fix cd handling" && git push', "M", BLOCK),
@@ -381,6 +433,11 @@ DIR_CASES = [
     ('echo "unterminated\ngit push origin main', "F", ALLOW),
     ("git commit -m x # c ' q\ngit push", "M", ALLOW),
     ("cat <<EOF > f\nbody\nEOF\ngit push", "M", ALLOW),
+    # It also reads the branch before the command runs, so a branch switch
+    # earlier in the same command is not seen. Tier A closes this after a
+    # `cd` only.
+    ("git checkout main && git push", "F", ALLOW),
+    ("git checkout main; git push", "F", ALLOW),
     # The same gaps with a `cd` word present: the directory is unknown, but
     # the old checks do not see the git operation at all (a push on a later
     # line; `-c 'git` read as a git option).
@@ -429,11 +486,44 @@ def run_dir_cases(paths: dict[str, str]) -> list[str]:
 
 # Fragments for the differential test: every prefix, joined every way, with
 # every git operation.
+# The differential test's own list of git subcommands that cannot switch
+# branches, kept apart from the hook's so that a mistake there shows up here.
+_SAME_BRANCH = {"add", "commit", "status", "diff", "log", "show", "fetch", "pull", "merge", "push", "rebase", "stash"}
+
+
+def _subcommand(text: str) -> str:
+    words = text.split() + ["", "", ""]
+    return words[3] if words[1] == "-C" else words[1]
+
+
+def _may_drop_block(steps) -> bool:
+    """True if a plain chain is one where the new hook may allow what the old one blocks.
+
+    That takes a chain of only `cd` and `git` commands that has left the
+    session directory, in which no command the old hook blocks comes after a
+    git command that can switch branches.
+    """
+    if steps is None or any(text.split()[0] != "git" for text, _, _ in steps):
+        return False
+    for i, (text, _, _) in enumerate(steps):
+        earlier_keep_branch = all(_subcommand(t) in _SAME_BRANCH for t, _, _ in steps[:i])
+        if old_hook.check_command(text) and not earlier_keep_branch:
+            return False
+    return any(directory not in (None, hook.UNKNOWN_DIR) for _, directory, _ in steps)
+
+
 _PREFIXES = [
     "", "true", "cd {F}", "cd {M}", "cd ../feat-repo", "cd ../main-repo", "cd '{F}'",
     "cd feat-repo", "cd $DIR", "cd -", "cd {F} extra", "pushd {F}", "(cd {F})",
     "builtin cd {F}", "X=1 cd {F}", "GIT_DIR={M}/.git", "echo 'cd {F}'", "echo \\$'a\\'",
     "cd {F} && cd {M}", "cd {M} && cd {F}", "cd {F} && nice", "cd {F} && true &&", "true && cd {F} &&",
+    # an earlier git command that can, or cannot, switch branches
+    "cd {F} && git checkout main", "cd {F} && git switch main", "cd {F} && git checkout -B main",
+    "cd {F} && git branch -m main", "cd {F} && git symbolic-ref HEAD refs/heads/main",
+    "cd {F} && git -C {F} checkout main", "cd {F} && git --no-pager log", "cd {F} && git reset --hard x",
+    "cd {F} && git rebase x main", "cd {F} && git stash branch main", "git checkout main && cd {F}",
+    "cd {F} && git fetch", "cd {F} && git stash", "cd {F} && git rebase x", "cd {F} && git add . && git commit -m x",
+    "cd {M} && git checkout feature-x", "git checkout main",
 ]
 _JOINS = [" && ", "&&", "; ", " || ", " & ", " | ", "\n", " "]
 _OPERATIONS = [
@@ -447,10 +537,9 @@ _OPERATIONS = [
 def run_differential(paths: dict[str, str]) -> tuple[list[str], int]:
     """Whatever the old hook blocks, the new one blocks too.
 
-    The one exception is a plain chain of only `cd` and `git` commands that
-    has left the session directory: there the new hook knows where git runs
-    and the old one did not. The exemption reads the chain's commands from
-    plain_chain (a `cd` is not listed, so every listed command must be git).
+    The one exception is a plain chain of only `cd` and git commands that
+    cannot switch branches, once it has left the session directory: there the
+    new hook knows where git runs and the old one did not (_may_drop_block).
     """
     corpus = {cmd for cmd, _, _ in CASES} | {t for t, _, _ in DIR_CASES}
     corpus |= {p + j + o for p, j, o in itertools.product(_PREFIXES, _JOINS, _OPERATIONS)}
@@ -462,10 +551,8 @@ def run_differential(paths: dict[str, str]) -> tuple[list[str], int]:
             checked += 1
             if not old_hook.check_command(cmd) or hook.check_command(cmd):
                 continue
-            steps = hook.plain_chain(cmd)
-            only_cd_and_git = steps is not None and all(text.split()[0] == "git" for text, _ in steps)
-            if not only_cd_and_git or all(directory is None for _, directory in steps):
-                failures.append(f"  old blocks, new allows, not Tier A: {template!r} from session {session}")
+            if not _may_drop_block(hook.plain_chain(cmd)):
+                failures.append(f"  old blocks, new allows: {template!r} from session {session}")
     return failures, checked
 
 
@@ -543,6 +630,35 @@ def run_error_cases(paths: dict[str, str]) -> list[str]:
     return failures
 
 
+def run_message_cases(paths: dict[str, str]) -> list[str]:
+    """A block that rests on a directory the hook is not sure of says so."""
+    hint = ("git -C <path>", "cd /abs/path && git")
+    # (session, command, text the reason must contain, text it must not contain)
+    cases = [
+        # unknown directory, from a feature session: no claim about main
+        ("F", "cd sub && git push", hint, ("on main",)),
+        ("F", "cd {M}; git rebase x", hint, ("on main",)),
+        # the session is on main, but the command may not run there
+        ("M", "cd {F} && npm test && git push", hint, ("on main",)),
+        ("M", "cd {F} && git status | head && git rebase origin/main", hint, ("on main",)),
+        ("M", "cd {F}; git rebase x", hint, ("on main",)),
+        # a branch switch earlier in the chain
+        ("M", "cd {F} && git checkout main && git push", hint, ("on main",)),
+        # facts stay facts, without the hint
+        ("F", "cd {M} && git rebase x", ("git rebase while on main",), hint),
+        ("M", "git rebase x", ("git rebase while on main",), hint),
+        ("M", "git status | head && git rebase x", ("git rebase while on main",), hint),
+        ("F", "cd $DIR && git push origin main", ("Pushing to main",), hint),
+    ]
+    failures = []
+    for session, template, wanted, unwanted in cases:
+        os.chdir(paths[session])
+        reason = hook.check_command(_fill(template, paths)) or ""
+        if not all(w in reason for w in wanted) or any(u in reason for u in unwanted):
+            failures.append(f"  message for {template!r} from session {session}: {reason!r}")
+    return failures
+
+
 def run_symlink_cases(paths: dict[str, str]) -> list[str]:
     """`cd ..` is only followed when a logical and a physical shell agree."""
     failures = []
@@ -613,6 +729,7 @@ def run_repo_cases() -> tuple[list[str], int]:
             differential_failures, checked = run_differential(paths)
             failures += differential_failures
             failures += run_error_cases(paths)
+            failures += run_message_cases(paths)
             failures += run_symlink_cases(paths)
         finally:
             os.chdir(old_cwd)
@@ -642,7 +759,7 @@ def main() -> int:
     summary = (
         f"{len(CASES)} pinned-branch cases, {grammar} grammar cases, {len(DIR_CASES)} directory cases, "
         f"{differential} differential checks against the hook from before T-2625, "
-        f"8 error-path and 7 symlink checks"
+        f"8 error-path, 10 message and 7 symlink checks"
     )
 
     if failures:
